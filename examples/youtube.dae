@@ -1,0 +1,8 @@
+# Merge into the existing configuration; preserve other MITM client admission and plugin settings.
+mitm {
+  enabled: true
+}
+
+plugins {
+  youtube {}
+}
