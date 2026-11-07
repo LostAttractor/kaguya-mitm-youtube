@@ -33,6 +33,8 @@ import (
 )
 
 type latencyExchange struct {
+	consumerGate                                      <-chan struct{}
+	responseReady                                     chan *http.Response
 	start                                             time.Time
 	mu                                                sync.Mutex
 	times                                             map[string]time.Duration
@@ -41,19 +43,26 @@ type latencyExchange struct {
 	gate                                              <-chan struct{}
 	blocked, upstreamEntered, upstreamDone, mediaRead chan struct{}
 	knownLength                                       bool
-	header, data, clean, media                        []byte
+	header, data, clean, control, media               []byte
+	mediaSize                                         int
+	raw                                               bool
+	connection                                        string
 }
 
-func newLatencyExchange(t *testing.T, ads, known bool, phase string) *latencyExchange {
+func newLatencyExchange(t testing.TB, ads, known bool, phase string) *latencyExchange {
 	h, d, clean := testOnesie(t, 25, 1, ads)
 	return &latencyExchange{
 		times: make(map[string]time.Duration), phase: phase, delay: 40 * time.Millisecond,
 		blocked: make(chan struct{}), upstreamEntered: make(chan struct{}), upstreamDone: make(chan struct{}), mediaRead: make(chan struct{}),
-		knownLength: known, header: h, data: d, clean: clean, media: []byte("first-media-and-tail"),
+		knownLength: known, header: h, data: d, clean: clean, control: ytJoin(frame(10, h), frame(11, d)),
+		media: []byte("first-media-and-tail"), mediaSize: len("first-media-and-tail"),
 	}
 }
 
 func (x *latencyExchange) mark(stage string) {
+	if x.times == nil {
+		return
+	}
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	x.times[stage] = time.Since(x.start)
@@ -87,13 +96,13 @@ func (x *latencyExchange) wait(ctx context.Context, stage string) bool {
 type latencyPlugin struct {
 	plugin.HTTPPlugin
 	enabled bool
-	active  *atomic.Pointer[latencyExchange]
+	network *latencyNetwork
 }
 
 func (p *latencyPlugin) Close() error { return p.HTTPPlugin.(io.Closer).Close() }
 func (p *latencyPlugin) Wrap(flow plugin.Flow, next plugin.Handler) plugin.Handler {
 	observedNext := func(e *plugin.Exchange) (*plugin.Response, error) {
-		x := p.active.Load()
+		x := p.network.exchange(e.Request.Head)
 		if x != nil {
 			x.mark("next")
 		}
@@ -108,7 +117,12 @@ func (p *latencyPlugin) Wrap(flow plugin.Flow, next plugin.Handler) plugin.Handl
 		wrapped = p.HTTPPlugin.Wrap(flow, wrapped)
 	}
 	return func(e *plugin.Exchange) (*plugin.Response, error) {
-		x := p.active.Load()
+		x := p.network.exchange(e.Request.Head)
+		if x != nil {
+			x.mu.Lock()
+			x.connection, _ = plugin.IDs(e.Request.Head.Context())
+			x.mu.Unlock()
+		}
 		r, err := wrapped(e)
 		if x != nil {
 			x.mark("wrapReturn")
@@ -117,16 +131,23 @@ func (p *latencyPlugin) Wrap(flow plugin.Flow, next plugin.Handler) plugin.Handl
 	}
 }
 
-func awaitLatency(t *testing.T, ch <-chan struct{}, name string) {
-	t.Helper()
+func waitLatency(ch <-chan struct{}, name string) error {
 	select {
 	case <-ch:
+		return nil
 	case <-time.After(3 * time.Second):
-		t.Fatalf("timed out waiting for %s", name)
+		return fmt.Errorf("timed out waiting for %s", name)
 	}
 }
 
-func awaitLatencyBudget(t *testing.T, budget *membuffer.Budget) {
+func awaitLatency(t testing.TB, ch <-chan struct{}, name string) {
+	t.Helper()
+	if err := waitLatency(ch, name); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func awaitLatencyBudget(t testing.TB, budget *membuffer.Budget) {
 	t.Helper()
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
@@ -141,7 +162,7 @@ func awaitLatencyBudget(t *testing.T, budget *membuffer.Budget) {
 	}
 }
 
-func latencyAuthority(t *testing.T) (*localca.Authority, *x509.CertPool) {
+func latencyAuthority(t testing.TB) (*localca.Authority, *x509.CertPool) {
 	t.Helper()
 	dir := t.TempDir()
 	cert, key := filepath.Join(dir, "ca.pem"), filepath.Join(dir, "ca.key")
@@ -161,7 +182,7 @@ func latencyAuthority(t *testing.T) (*localca.Authority, *x509.CertPool) {
 	return a, roots
 }
 
-func latencyPacketConn(t *testing.T) net.PacketConn {
+func latencyPacketConn(t testing.TB) net.PacketConn {
 	t.Helper()
 	p, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
@@ -171,13 +192,17 @@ func latencyPacketConn(t *testing.T) net.PacketConn {
 	return p
 }
 
-func latencyClient(t *testing.T, proto int, name string, a *localca.Authority, roots *x509.CertPool, host *mitm.Host, handler http.Handler) *http.Client {
+func latencyClient(t testing.TB, proto int, name string, a *localca.Authority, roots *x509.CertPool, host *mitm.Host, handler http.Handler, connections *latencyConnections) *http.Client {
 	t.Helper()
 	flow := plugin.Flow{Host: name, Port: 443, Source: netip.MustParseAddrPort("127.0.0.1:12345")}
 	verified := &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
 	if proto == 2 {
 		up := httptest.NewUnstartedServer(handler)
 		up.EnableHTTP2 = true
+		up.Config.ConnContext = func(ctx context.Context, _ net.Conn) context.Context {
+			connections.upstream.Add(1)
+			return ctx
+		}
 		up.TLS = a.TLSConfig(name)
 		up.TLS.NextProtos = []string{"h2"}
 		up.StartTLS()
@@ -192,27 +217,58 @@ func latencyClient(t *testing.T, proto int, name string, a *localca.Authority, r
 					return (&net.Dialer{}).DialContext(ctx, "tcp4", up.Listener.Addr().String())
 				}}, nil
 			}
-			proxy, closeProxy := host.HandlerForFlow("https", flow, plan)
-			t.Cleanup(closeProxy)
-			down := httptest.NewUnstartedServer(proxy)
-			down.EnableHTTP2 = true
-			down.TLS = a.TLSConfig(name)
-			down.TLS.NextProtos = []string{"h2"}
-			down.StartTLS()
-			t.Cleanup(down.Close)
-			target = down.Listener.Addr().String()
+			listener, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var active sync.Map
+			var workers sync.WaitGroup
+			accepted := make(chan struct{})
+			go func() {
+				defer close(accepted)
+				for {
+					conn, err := listener.Accept()
+					if err != nil {
+						return
+					}
+					active.Store(conn, struct{}{})
+					workers.Go(func() {
+						defer active.Delete(conn)
+						defer conn.Close()
+						if err := host.ServeConn(conn, flow, plan); err != nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, io.EOF) {
+							t.Errorf("H2 host: %v", err)
+						}
+					})
+				}
+			}()
+			t.Cleanup(func() {
+				listener.Close()
+				awaitLatency(t, accepted, "H2 accept shutdown")
+				active.Range(func(key, _ any) bool { key.(net.Conn).Close(); return true })
+				done := make(chan struct{})
+				go func() { workers.Wait(); close(done) }()
+				awaitLatency(t, done, "H2 host shutdown")
+			})
+			target = listener.Addr().String()
 		}
 		transport := &http.Transport{ForceAttemptHTTP2: true, TLSClientConfig: verified, DialContext: func(ctx context.Context, _, address string) (net.Conn, error) {
 			if address != net.JoinHostPort(name, "443") {
 				return nil, fmt.Errorf("non-fixture address: %s", address)
 			}
-			return (&net.Dialer{}).DialContext(ctx, "tcp4", target)
+			conn, err := (&net.Dialer{}).DialContext(ctx, "tcp4", target)
+			if err == nil {
+				connections.downstream.Add(1)
+			}
+			return conn, err
 		}}
 		t.Cleanup(transport.CloseIdleConnections)
 		return &http.Client{Transport: transport, Timeout: 5 * time.Second}
 	}
 	upPackets := latencyPacketConn(t)
-	up := &http3.Server{TLSConfig: a.TLSConfig(name), Handler: handler}
+	up := &http3.Server{TLSConfig: a.TLSConfig(name), Handler: handler, ConnContext: func(ctx context.Context, _ *quic.Conn) context.Context {
+		connections.upstream.Add(1)
+		return ctx
+	}}
 	upDone := make(chan struct{})
 	go func() { defer close(upDone); _ = up.Serve(upPackets) }()
 	t.Cleanup(func() { up.Close(); awaitLatency(t, upDone, "H3 upstream shutdown") })
@@ -251,22 +307,58 @@ func latencyClient(t *testing.T, proto int, name string, a *localca.Authority, r
 		if address != net.JoinHostPort(name, "443") {
 			return nil, fmt.Errorf("non-fixture address: %s", address)
 		}
-		return clientQUIC.Dial(ctx, target, cfg, qc)
+		conn, err := clientQUIC.Dial(ctx, target, cfg, qc)
+		if err == nil {
+			connections.downstream.Add(1)
+		}
+		return conn, err
 	}}
 	t.Cleanup(func() { transport.Close() })
 	return &http.Client{Transport: transport, Timeout: 5 * time.Second}
 }
 
 type latencyNetwork struct {
-	client *http.Client
-	active atomic.Pointer[latencyExchange]
-	budget *membuffer.Budget
-	host   *mitm.Host
-	mode   string
-	proto  int
+	client      *http.Client
+	mu          sync.Mutex
+	exchanges   map[string]*latencyExchange
+	serial      uint64
+	connections latencyConnections
+	budget      *membuffer.Budget
+	host        *mitm.Host
+	mode        string
+	proto       int
 }
 
-func newLatencyNetwork(t *testing.T, proto int, mode string) *latencyNetwork {
+type latencyConnections struct {
+	downstream atomic.Int64
+	upstream   atomic.Int64
+}
+
+func (n *latencyNetwork) exchange(r *http.Request) *latencyExchange {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.exchanges[r.Header.Get("X-Latency-Exchange")]
+}
+
+func (n *latencyNetwork) track(r *http.Request, x *latencyExchange) func() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.exchanges == nil {
+		n.exchanges = make(map[string]*latencyExchange)
+	}
+	n.serial++
+	id := strconv.FormatUint(n.serial, 10)
+	r.Header.Set("X-Latency-Exchange", id)
+	x.start = time.Now()
+	n.exchanges[id] = x
+	return func() {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		delete(n.exchanges, id)
+	}
+}
+
+func newLatencyNetwork(t testing.TB, proto int, mode string) *latencyNetwork {
 	t.Helper()
 	n := &latencyNetwork{mode: mode, proto: proto, budget: membuffer.NewBudget(128 << 20)}
 	a, roots := latencyAuthority(t)
@@ -278,7 +370,7 @@ func newLatencyNetwork(t *testing.T, proto int, mode string) *latencyNetwork {
 				if err != nil {
 					return nil, err
 				}
-				return &latencyPlugin{p.(plugin.HTTPPlugin), mode != "host", &n.active}, nil
+				return &latencyPlugin{p.(plugin.HTTPPlugin), mode != "host", n}, nil
 			}, err
 		}}
 		configured, err := pluginhost.Configure(map[string]plugin.Definition{"youtube": definition}, []plugin.Spec{{ID: "youtube", Type: "youtube", Config: &config_parser.Section{Name: "youtube"}}})
@@ -302,7 +394,7 @@ func newLatencyNetwork(t *testing.T, proto int, mode string) *latencyNetwork {
 		if r.ProtoMajor != proto {
 			t.Errorf("upstream protocol=%s, want H%d", r.Proto, proto)
 		}
-		x := n.active.Load()
+		x := n.exchange(r)
 		if x != nil {
 			x.mark("upstream")
 			close(x.upstreamEntered)
@@ -324,12 +416,18 @@ func newLatencyNetwork(t *testing.T, proto int, mode string) *latencyNetwork {
 		if !bytes.Equal(requestBody, ytBytes(3, ytBytes(5, []byte("latency-key")))) {
 			t.Error("upstream request body changed")
 		}
-		control := ytJoin(frame(10, x.header), frame(11, x.data))
-		media := frame(21, x.media)
+		control := x.control
+		var framing [10]byte
+		mediaHeader := appendUMPInt(framing[:0], 21)
+		mediaHeader = appendUMPInt(mediaHeader, uint32(x.mediaSize))
 		w.Header().Set("Content-Type", "application/vnd.yt-ump")
+		if x.raw {
+			control, mediaHeader = nil, nil
+			w.Header().Set("Content-Type", "application/octet-stream")
+		}
 		w.Header().Set("ETag", "original")
 		if x.knownLength {
-			w.Header().Set("Content-Length", strconv.Itoa(len(control)+len(media)))
+			w.Header().Set("Content-Length", strconv.Itoa(len(control)+len(mediaHeader)+x.mediaSize))
 		}
 		if !x.wait(r.Context(), "headers") {
 			return
@@ -340,18 +438,37 @@ func newLatencyNetwork(t *testing.T, proto int, mode string) *latencyNetwork {
 			return
 		}
 		write := func(b []byte) bool { _, err := w.Write(b); return err == nil && controller.Flush() == nil }
-		if !write(control[:len(control)-1]) || !x.wait(r.Context(), "control") {
+		if len(control) != 0 {
+			if !write(control[:len(control)-1]) || !x.wait(r.Context(), "control") {
+				return
+			}
+			if _, err := w.Write(control[len(control)-1:]); err != nil {
+				return
+			}
+		}
+		if _, err := w.Write(mediaHeader); err != nil {
 			return
 		}
-		firstMedia := len(media) - len(x.media) + 1
-		if !write(ytJoin(control[len(control)-1:], media[:firstMedia])) || !x.wait(r.Context(), "media") {
+		first := 1
+		if x.raw {
+			first = min(len(x.media), x.mediaSize)
+		}
+		if !write(x.media[:first]) || !x.wait(r.Context(), "media") {
 			return
 		}
-		_ = write(media[firstMedia:])
+		for sent := first; sent < x.mediaSize; {
+			offset := sent % len(x.media)
+			chunk := x.media[offset : offset+min(len(x.media)-offset, x.mediaSize-sent)]
+			count, err := w.Write(chunk)
+			if err != nil {
+				return
+			}
+			sent += count
+		}
 	})
-	n.client = latencyClient(t, proto, "rr1.googlevideo.com", a, roots, n.host, upstream)
+	n.client = latencyClient(t, proto, "rr1.googlevideo.com", a, roots, n.host, upstream, &n.connections)
 	if mode == "hot" || mode == "hot-noads" || mode == "unmatched" {
-		configClient := latencyClient(t, proto, "youtubei.googleapis.com", a, roots, n.host, upstream)
+		configClient := latencyClient(t, proto, "youtubei.googleapis.com", a, roots, n.host, upstream, new(latencyConnections))
 		r, err := configClient.Post("https://youtubei.googleapis.com/youtubei/v1/config", "application/x-protobuf", nil)
 		if err != nil {
 			t.Fatal(err)
@@ -365,7 +482,7 @@ func newLatencyNetwork(t *testing.T, proto int, mode string) *latencyNetwork {
 	return n
 }
 
-func (n *latencyNetwork) request(t *testing.T, ctx context.Context) *http.Request {
+func (n *latencyNetwork) request(t testing.TB, ctx context.Context) *http.Request {
 	t.Helper()
 	path := "/initplayback"
 	if n.mode == "unmatched" {
@@ -378,16 +495,15 @@ func (n *latencyNetwork) request(t *testing.T, ctx context.Context) *http.Reques
 	return r
 }
 
-func (n *latencyNetwork) measure(t *testing.T, x *latencyExchange) map[string]time.Duration {
+func (n *latencyNetwork) measure(t testing.TB, x *latencyExchange) map[string]time.Duration {
 	t.Helper()
 	return n.measureRequest(t, x, n.request(t, t.Context()))
 }
 
-func (n *latencyNetwork) measureRequest(t *testing.T, x *latencyExchange, r *http.Request) map[string]time.Duration {
+func (n *latencyNetwork) measureRequest(t testing.TB, x *latencyExchange, r *http.Request) map[string]time.Duration {
 	t.Helper()
-	x.start = time.Now()
-	n.active.Store(x)
-	defer n.active.Store(nil)
+	untrack := n.track(r, x)
+	defer untrack()
 	response, err := n.client.Do(r)
 	if err != nil {
 		t.Fatal(err)
@@ -510,12 +626,17 @@ func TestLatencyHostMediaBeforeTail(t *testing.T) {
 					gate := make(chan struct{})
 					x.gate = gate
 					var wg sync.WaitGroup
-					t.Cleanup(wg.Wait)
+					release := sync.OnceFunc(func() { close(gate) })
+					t.Cleanup(func() { release(); wg.Wait() })
+					result := make(chan error, 1)
 					wg.Go(func() {
-						defer close(gate)
-						awaitLatency(t, x.mediaRead, "first payload delivery before the media tail")
+						defer release()
+						result <- waitLatency(x.mediaRead, "first payload delivery before the media tail")
 					})
 					n.measure(t, x)
+					if err := <-result; err != nil {
+						t.Fatal(err)
+					}
 				})
 			}
 		}
@@ -536,14 +657,19 @@ func TestLatencyHostSlowUpload(t *testing.T) {
 					r.ContentLength = -1
 				}
 				var wg sync.WaitGroup
-				t.Cleanup(wg.Wait)
+				release := sync.OnceFunc(func() { close(source.gates[0]); close(source.gates[1]) })
+				t.Cleanup(func() { release(); wg.Wait() })
+				result := make(chan error, 1)
 				wg.Go(func() {
-					awaitLatency(t, x.upstreamEntered, "real upstream entry before the upload tail")
+					defer release()
+					err := waitLatency(x.upstreamEntered, "real upstream entry before the upload tail")
 					x.mark("uploadReleased")
-					close(source.gates[0])
-					close(source.gates[1])
+					result <- err
 				})
 				n.measureRequest(t, x, r)
+				if err := <-result; err != nil {
+					t.Fatal(err)
+				}
 			})
 		}
 	}
@@ -557,11 +683,12 @@ func TestLatencyHostCancellation(t *testing.T) {
 					n := newLatencyNetwork(t, proto, "hot")
 					x := newLatencyExchange(t, true, false, phase)
 					x.gate = make(chan struct{})
-					x.start = time.Now()
-					n.active.Store(x)
 					ctx, cancel := context.WithCancel(t.Context())
 					defer cancel()
-					response, err := n.client.Do(n.request(t, ctx))
+					r := n.request(t, ctx)
+					untrack := n.track(r, x)
+					defer untrack()
+					response, err := n.client.Do(r)
 					if err != nil {
 						t.Fatal(err)
 					}

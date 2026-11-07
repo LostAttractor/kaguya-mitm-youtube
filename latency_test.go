@@ -325,27 +325,39 @@ func TestLatencyUMPControlAndMediaTail(t *testing.T) {
 	}
 }
 
+func latencyOnesie(t testing.TB, size int, ads, compressible bool) (header, data, clean []byte, plainSize int) {
+	t.Helper()
+	rng := rand.New(rand.NewPCG(1, 2))
+	padding := make([]byte, size)
+	for i := range padding {
+		if compressible {
+			padding[i] = "synthetic playback metadata;"[i%len("synthetic playback metadata;")]
+		} else {
+			padding[i] = byte(rng.Uint32())
+		}
+	}
+	keep := ytBytes(99, padding)
+	player := ytPlayer(keep)
+	clean = ytBytes(4, ytBytes(2, player))
+	if ads {
+		player = ytPlayer(keep, ytPlacement(), ytSlot())
+	}
+	plain := ytBytes(4, ytBytes(2, player))
+	ct, iv, sig := testEncrypt(t, testCompress(t, plain, 1))
+	return ytUint(1, 25), ytJoin(ytBytes(1, ct), ytBytes(2, sig), ytBytes(3, iv), ytUint(4, 1)), clean, len(plain)
+}
+
 func BenchmarkOnesieSize(b *testing.B) {
 	for _, size := range []int{64 << 10, 512 << 10, 2 << 20} {
 		b.Run(fmt.Sprintf("%dKiB", size>>10), func(b *testing.B) {
-			rng := rand.New(rand.NewPCG(1, 2))
-			padding := make([]byte, size)
-			for i := range padding {
-				padding[i] = byte(rng.Uint32())
-			}
-			keep := ytBytes(99, padding)
-			plain := ytBytes(4, ytBytes(2, ytPlayer(keep, ytPlacement(), ytSlot())))
-			want := ytBytes(4, ytBytes(2, ytPlayer(keep)))
-			ct, iv, sig := testEncrypt(b, testCompress(b, plain, 1))
-			h := ytUint(1, 25)
-			d := ytJoin(ytBytes(1, ct), ytBytes(2, sig), ytBytes(3, iv), ytUint(4, 1))
+			h, d, want, plainSize := latencyOnesie(b, size, true, false)
 			w := ytWorkspace(b, maxWork)
 			outH, outD, changed, err := rewriteOnesie(h, d, testKey, w)
 			if err != nil || !changed || !bytes.Equal(decryptedPart(b, 25, 1, outH, outD), want) {
 				b.Fatal("size fixture could not be rewritten correctly", err)
 			}
 			w.close()
-			b.SetBytes(int64(len(plain)))
+			b.SetBytes(int64(plainSize))
 			b.ReportAllocs()
 			for b.Loop() {
 				_, _, changed, err := rewriteOnesie(h, d, testKey, w)
@@ -354,7 +366,7 @@ func BenchmarkOnesieSize(b *testing.B) {
 					b.Fatal("rewrite failed", err)
 				}
 			}
-			b.ReportMetric(float64(len(plain)), "plain-B")
+			b.ReportMetric(float64(plainSize), "plain-B")
 			b.ReportMetric(float64(len(frame(10, h))+len(frame(11, d))), "wire-B")
 			if w.budget.Status().Used != 0 {
 				b.Fatal("budget was not released after the benchmark", w.budget.Status())
