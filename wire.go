@@ -96,25 +96,7 @@ func fieldUint(data []byte, n protowire.Number) (uint64, bool, error) {
 	return value, found, nil
 }
 
-func (w *workspace) bytesField(n protowire.Number, data []byte) ([]byte, error) {
-	if !n.IsValid() {
-		return nil, errWire
-	}
-	if len(data) > maxBody {
-		return nil, errMessageSize
-	}
-	size := protowire.SizeTag(n) + protowire.SizeBytes(len(data))
-	if size > maxBody {
-		return nil, errMessageSize
-	}
-	out, err := w.alloc(size)
-	if err != nil {
-		return nil, err
-	}
-	out = protowire.AppendTag(out[:0], n, protowire.BytesType)
-	return protowire.AppendBytes(out, data), nil
-}
-
+// Replacements are borrowed length-delimited payloads; nil deletes a field.
 func transformWire(data []byte, fn func(wireField) ([]byte, bool, error), w *workspace) ([]byte, bool, error) {
 	if len(data) > maxBody {
 		return nil, false, errMessageSize
@@ -135,28 +117,35 @@ func transformWire(data []byte, fn func(wireField) ([]byte, bool, error), w *wor
 		if err != nil {
 			return err
 		}
-		if !replace {
-			replacement = f.raw
+		size := len(f.raw)
+		if replace {
+			size = 0
+			if replacement != nil {
+				if len(replacement) > maxBody {
+					return errMessageSize
+				}
+				size = protowire.SizeTag(f.number) + protowire.SizeBytes(len(replacement))
+			}
 		}
 		if !changed && !replace {
 			offset += len(f.raw)
 			return nil
 		}
 		if !changed {
-			if len(replacement) > maxBody-offset {
+			if size > maxBody-offset {
 				return errMessageSize
 			}
-			out, err = w.alloc(max(len(data), offset+len(replacement)))
+			out, err = w.alloc(max(len(data), offset+size))
 			if err != nil {
 				return err
 			}
 			copy(out, data[:offset])
 			out, changed = out[:offset], true
 		}
-		if len(replacement) > maxBody-len(out) {
+		if size > maxBody-len(out) {
 			return errMessageSize
 		}
-		if needed := len(out) + len(replacement); needed > cap(out) {
+		if needed := len(out) + size; needed > cap(out) {
 			grown, err := w.alloc(max(needed, min(maxBody, 2*cap(out))))
 			if err != nil {
 				return err
@@ -164,7 +153,12 @@ func transformWire(data []byte, fn func(wireField) ([]byte, bool, error), w *wor
 			copy(grown, out)
 			out = grown[:len(out)]
 		}
-		out = append(out, replacement...)
+		if !replace {
+			out = append(out, f.raw...)
+		} else if replacement != nil {
+			out = protowire.AppendTag(out, f.number, protowire.BytesType)
+			out = protowire.AppendBytes(out, replacement)
+		}
 		return nil
 	})
 	if err != nil {

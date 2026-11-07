@@ -104,8 +104,7 @@ func TestTransformWire(t *testing.T) {
 		out, changed, err := transformWire(data, func(f wireField) ([]byte, bool, error) {
 			calls++
 			if f.number == 1 || f.number == 2 {
-				replacement, err := w.bytesField(f.number, bytes.Repeat([]byte{byte(f.number)}, 128*int(f.number)))
-				return replacement, true, err
+				return bytes.Repeat([]byte{byte(f.number)}, 128*int(f.number)), true, nil
 			}
 			return nil, false, nil
 		}, w)
@@ -156,7 +155,7 @@ func TestTransformWireLimits(t *testing.T) {
 		if f.number == 1 {
 			return nil, true, nil
 		}
-		return ytBytes(2, []byte("longer replacement")), true, nil
+		return []byte("longer replacement"), true, nil
 	}, w)
 	if err == nil || changed || out != nil || calls != 2 || w.used == 0 {
 		t.Fatalf("growth budget failure: %x, %v, %v; calls=%d", out, changed, err, calls)
@@ -174,24 +173,62 @@ func TestTransformWireLimits(t *testing.T) {
 	if err == nil || changed || out != nil {
 		t.Fatalf("accepted oversized input: %v, %v", changed, err)
 	}
-	if _, err := ytWorkspace(t, maxWork).bytesField(1, tooLarge); err == nil {
-		t.Fatal("accepted oversized byte field")
-	}
-	if _, err := ytWorkspace(t, maxWork).bytesField(1, tooLarge[:maxBody]); err == nil {
+	out, changed, err = transformWire(data, func(wireField) ([]byte, bool, error) { return tooLarge[:maxBody], true, nil }, ytWorkspace(t, maxWork))
+	if err == nil || changed || out != nil {
 		t.Fatal("ignored byte field framing size")
 	}
 }
 
+func TestTransformWireReplacementBudget(t *testing.T) {
+	original := bytes.Repeat([]byte("a"), 512<<10)
+	replacement := bytes.Repeat([]byte("b"), len(original))
+	suffix := []byte{0xa0, 0x06, 0x81, 0x00}
+	input := ytJoin(ytBytes(1, original), suffix)
+	want := ytJoin(ytBytes(1, replacement), suffix)
+	w := ytWorkspace(t, int64(len(want))+memoryOverhead)
+	out, changed, err := transformWire(input, func(f wireField) ([]byte, bool, error) {
+		if f.number != 1 {
+			return nil, false, nil
+		}
+		return replacement, true, nil
+	}, w)
+	if err != nil || !changed || !bytes.Equal(out, want) {
+		t.Fatalf("single-output budget: changed=%v err=%v used=%d", changed, err, w.used)
+	}
+	if !bytes.Equal(input, ytJoin(ytBytes(1, original), suffix)) || !bytes.Equal(replacement, bytes.Repeat([]byte("b"), len(original))) {
+		t.Fatal("borrowed input or replacement was modified")
+	}
+	if w.budget.Status().Peak != int64(len(want))+memoryOverhead {
+		t.Fatal("replacement allocated an intermediate field", w.budget.Status())
+	}
+	w.close()
+	if w.budget.Status().Used != 0 {
+		t.Fatal("replacement budget leaked", w.budget.Status())
+	}
+}
+
 func TestBytesField(t *testing.T) {
+	input := ytBytes(84813246, nil)
+	replace := func(wireField) ([]byte, bool, error) { return []byte("test"), true, nil }
 	w := ytWorkspace(t, maxWork)
-	out, err := w.bytesField(84813246, []byte("test"))
-	if err != nil || !bytes.Equal(out, ytBytes(84813246, []byte("test"))) || w.used <= int64(len(out)) || w.used != w.budget.Status().Used {
+	out, changed, err := transformWire(input, replace, w)
+	if err != nil || !changed || !bytes.Equal(out, ytBytes(84813246, []byte("test"))) || w.used <= int64(len(out)) || w.used != w.budget.Status().Used {
 		t.Fatalf("field = %x, %v; used=%d", out, err, w.used)
 	}
-	if _, err := w.bytesField(0, nil); err == nil {
+	if _, _, err := transformWire([]byte{0}, replace, w); err == nil {
 		t.Fatal("accepted invalid field number")
 	}
-	if _, err := ytWorkspace(t, 1).bytesField(1, []byte("test")); err == nil {
+	if _, _, err := transformWire(input, replace, ytWorkspace(t, 1)); err == nil {
 		t.Fatal("ignored byte-field budget")
+	}
+	for _, payload := range [][]byte{nil, {}} {
+		out, changed, err := transformWire(input, func(wireField) ([]byte, bool, error) { return payload, true, nil }, w)
+		var want []byte
+		if payload != nil {
+			want = input
+		}
+		if err != nil || !changed || !bytes.Equal(out, want) {
+			t.Fatalf("empty payload: out=%x want=%x changed=%v err=%v", out, want, changed, err)
+		}
 	}
 }

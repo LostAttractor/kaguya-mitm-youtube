@@ -137,8 +137,7 @@ func rewriteOnesie(header, data []byte, key keyMaterial, w *workspace) ([]byte, 
 			default:
 				return nil, false, nil
 			}
-			r, e := w.bytesField(f.number, b)
-			return r, true, e
+			return b, true, nil
 		}, w)
 		return header, out, err == nil, err
 	}
@@ -152,8 +151,7 @@ func rewriteOnesie(header, data []byte, key keyMaterial, w *workspace) ([]byte, 
 		default:
 			return nil, false, nil
 		}
-		r, e := w.bytesField(f.number, b)
-		return r, true, e
+		return b, true, nil
 	}, w)
 	if err != nil {
 		return nil, nil, false, err
@@ -162,8 +160,7 @@ func rewriteOnesie(header, data []byte, key keyMaterial, w *workspace) ([]byte, 
 		if f.number != 4 {
 			return nil, false, nil
 		}
-		r, e := w.bytesField(4, params)
-		return r, true, e
+		return params, true, nil
 	}, w)
 	return header, ct, err == nil, err
 }
@@ -251,8 +248,7 @@ func rewriteProxyResponse(data []byte, w *workspace) ([]byte, bool, error) {
 	}
 	return transformWire(data, func(f wireField) ([]byte, bool, error) {
 		if f.number == 4 {
-			r, e := w.bytesField(4, body)
-			return r, true, e
+			return body, true, nil
 		}
 		if f.number == 3 {
 			name, _, e := innerHeader(f.data)

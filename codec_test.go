@@ -60,15 +60,18 @@ func TestOnesieInvalidCryptoReplay(t *testing.T) {
 	header, data, _ := testOnesie(t, 25, 0, true)
 	for _, field := range []int{1, 2, 3, 4} {
 		w := ytWorkspace(t, 128<<20)
-		invalid, _, err := transformWire(data, func(f wireField) ([]byte, bool, error) {
-			if int(f.number) != field {
-				return nil, false, nil
+		var invalid []byte
+		err := walkFields(data, func(f wireField) error {
+			switch {
+			case int(f.number) != field:
+				invalid = append(invalid, f.raw...)
+			case field == 4:
+				invalid = append(invalid, ytUint(4, 99)...)
+			default:
+				invalid = append(invalid, ytBytes(f.number, []byte{1})...)
 			}
-			if field == 4 {
-				return ytUint(4, 99), true, nil
-			}
-			return ytBytes(f.number, []byte{1}), true, nil
-		}, w)
+			return nil
+		})
 		if err != nil {
 			t.Fatal(err)
 		}

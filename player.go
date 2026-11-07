@@ -61,14 +61,12 @@ func rewriteMessage(data []byte, kind messageKind, jsonBody bool, w *workspace) 
 			if err != nil || !changed {
 				return nil, false, err
 			}
-			raw, err := w.bytesField(player.number, out)
-			return raw, true, err
+			return out, true, nil
 		}, w)
 		if err != nil || !changed {
 			return nil, false, err
 		}
-		raw, err := w.bytesField(f.number, out)
-		return raw, true, err
+		return out, true, nil
 	}, w)
 }
 
@@ -165,8 +163,7 @@ func rewritePlayer(data []byte, w *workspace) ([]byte, bool, error) {
 			if err != nil || !changed {
 				return nil, false, err
 			}
-			raw, err := w.bytesField(f.number, out)
-			return raw, true, err
+			return out, true, nil
 		default:
 			return nil, false, nil
 		}
