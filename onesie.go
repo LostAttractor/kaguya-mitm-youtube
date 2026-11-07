@@ -9,9 +9,12 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"errors"
 	"mime"
 	"strings"
 )
+
+var errAuthentication = errors.New("youtube control authentication failed")
 
 func authenticate(key keyMaterial, content, iv, signature []byte) bool {
 	if len(iv) != aes.BlockSize || len(signature) != sha256.Size || len(content) == 0 || len(content) > maxBody {
@@ -100,8 +103,11 @@ func rewriteOnesie(header, data []byte, key keyMaterial, w *workspace) ([]byte, 
 	default:
 		return nil, nil, false, errUnknown
 	}
-	if err != nil || !authenticate(key, ct, iv, sig) {
-		return nil, nil, false, errUnknown
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if !authenticate(key, ct, iv, sig) {
+		return nil, nil, false, errAuthentication
 	}
 	plain, err := crypt(key, ct, iv, w)
 	if err != nil {

@@ -7,6 +7,7 @@ import (
 	"compress/flate"
 	"compress/gzip"
 	"compress/zlib"
+	"errors"
 	"io"
 	"strings"
 
@@ -14,6 +15,8 @@ import (
 	"github.com/daeuniverse/dae/common/fileio"
 	"github.com/daeuniverse/dae/pkg/membuffer"
 )
+
+var errUnsupportedEncoding = errors.New("unsupported youtube encoding")
 
 func (w *workspace) scratch(n int64) (func(), error) {
 	if err := w.ctx.Err(); err != nil {
@@ -42,7 +45,7 @@ func brotliWorkspace(data []byte) (int64, error) {
 		} else {
 			n = uint(data[0] >> 4 & 7)
 			if n == 1 {
-				return 0, errUnknown
+				return 0, errUnsupportedEncoding
 			}
 			bits = 17
 			if n != 0 {
@@ -53,9 +56,30 @@ func brotliWorkspace(data []byte) (int64, error) {
 	return 2*(int64(1)<<bits) + (2 << 20), nil
 }
 
+func contentEncoding(values ...string) (string, bool) {
+	if len(values) == 0 {
+		return "identity", true
+	}
+	if len(values) != 1 {
+		return "", false
+	}
+	encoding := strings.ToLower(strings.TrimSpace(values[0]))
+	switch encoding {
+	case "", "identity":
+		return "identity", true
+	case "gzip", "deflate", "br":
+		return encoding, true
+	default:
+		return encoding, false
+	}
+}
+
 func decodeContent(data []byte, encoding string, w *workspace) ([]byte, error) {
-	encoding = strings.ToLower(strings.TrimSpace(encoding))
-	if encoding == "" || encoding == "identity" {
+	encoding, supported := contentEncoding(encoding)
+	if !supported {
+		return nil, errUnsupportedEncoding
+	}
+	if encoding == "identity" {
 		return data, nil
 	}
 	var reserve int64 = 1 << 20
@@ -65,9 +89,6 @@ func decodeContent(data []byte, encoding string, w *workspace) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-	}
-	if encoding != "gzip" && encoding != "deflate" && encoding != "br" {
-		return nil, errUnknown
 	}
 	release, err := w.scratch(reserve)
 	if err != nil {
@@ -104,7 +125,7 @@ func encodeContent(data []byte, algorithm uint64, w *workspace) ([]byte, error) 
 		return data, nil
 	}
 	if algorithm != 1 && algorithm != 2 {
-		return nil, errUnknown
+		return nil, errUnsupportedEncoding
 	}
 	release, err := w.scratch(8 << 20)
 	if err != nil {
@@ -153,6 +174,6 @@ func decodeAlgorithm(data []byte, algorithm uint64, w *workspace) ([]byte, error
 	case 2:
 		return decodeContent(data, "br", w)
 	default:
-		return nil, errUnknown
+		return nil, errUnsupportedEncoding
 	}
 }

@@ -3,6 +3,7 @@
 package youtube_test
 
 import (
+	"encoding/json/v2"
 	"errors"
 	"net/http"
 	"path/filepath"
@@ -49,6 +50,12 @@ func TestPublicHostComposition(t *testing.T) {
 	defer host.Close()
 	if len(host.Status().Plugins) != 1 || host.Status().Plugins[0].Type != "youtube" {
 		t.Fatal(host.Status())
+	}
+	var details struct {
+		Operations []any `json:"operations"`
+	}
+	if err := json.Unmarshal(host.Status().Plugins[0].Details, &details); err != nil || details.Operations == nil || len(details.Operations) != 0 {
+		t.Fatal("public host did not expose an empty diagnostics report", err, details)
 	}
 	for _, name := range []string{"youtubei.googleapis.com", "youtubei-att.googleapis.com", "rr1.googlevideo.com"} {
 		if host.Match(name, 443) != mitm.HTTPInspect {

@@ -123,6 +123,7 @@ type umpBody struct {
 	terminal    error
 	done        bool
 	observation *protocolObservation
+	stats       *diagnostics
 	media       bool
 	firstMedia  bool
 }
@@ -216,7 +217,19 @@ func (b *umpBody) next() {
 		return
 	}
 	b.media = typ == 21
-	if typ != 10 || size > maxHeader {
+	if typ != 10 {
+		b.remaining = size
+		return
+	}
+	result := unrecognized
+	defer func() {
+		if result == readFailure && (b.closed.Load() || b.ctx.Err() != nil) {
+			result = canceled
+		}
+		b.stats.record(opUMP, result)
+	}()
+	if size > maxHeader {
+		result = sizeLimit
 		b.remaining = size
 		return
 	}
@@ -231,43 +244,59 @@ func (b *umpBody) next() {
 	b.work = w
 	header, err := w.alloc(int(size))
 	if err != nil {
+		result = errorOutcome(err, processingFailure)
 		b.passthrough = true
 		return
 	}
 	read, err := io.ReadFull(&b.reader, header)
 	b.queue[1] = header[:read]
 	if err != nil {
+		result = errorOutcome(err, readFailure)
 		b.terminal = truncated(err)
 		return
 	}
 	kind, _, err := fieldUint(header, 1)
-	if err != nil || kind != 0 && kind != 25 {
+	if err != nil {
+		result = errorOutcome(err, invalidData)
+		return
+	}
+	if kind != 0 && kind != 25 {
+		result = unsupportedProfile
 		return
 	}
 	if kind == 0 {
 		if _, ok, e := fieldBytes(header, 4); e != nil || !ok {
+			if e != nil {
+				result = errorOutcome(e, invalidData)
+			}
 			return
 		}
 	}
 	n, typ, size, err = readUMPHeader(&b.reader, &b.headers[1])
 	b.queue[2] = b.headers[1][:n]
 	if err != nil {
+		result = errorOutcome(err, readFailure)
 		b.terminal = err
 		return
 	}
 	if typ != 11 || size > maxBody {
+		if size > maxBody {
+			result = sizeLimit
+		}
 		b.media = typ == 21
 		b.remaining = size
 		return
 	}
 	data, err := w.alloc(int(size))
 	if err != nil {
+		result = errorOutcome(err, processingFailure)
 		b.passthrough = true
 		return
 	}
 	read, err = io.ReadFull(&b.reader, data)
 	b.queue[3] = data[:read]
 	if err != nil {
+		result = errorOutcome(err, readFailure)
 		b.terminal = truncated(err)
 		return
 	}
@@ -276,7 +305,12 @@ func (b *umpBody) next() {
 	b.observation.event("ump_control_complete")
 	defer b.observation.stage("ump_control_transform", time.Now())
 	newHeader, newData, changed, err := rewriteOnesie(header, data, b.key, w)
-	if err != nil || !changed {
+	if err != nil {
+		result = errorOutcome(err, invalidData)
+		return
+	}
+	if !changed {
+		result = notModified
 		return
 	}
 	h := appendUMPInt(b.headers[0][:0], 10)
@@ -284,6 +318,7 @@ func (b *umpBody) next() {
 	d := appendUMPInt(b.headers[1][:0], 11)
 	d = appendUMPInt(d, uint32(len(newData)))
 	b.queue = [4][]byte{h, newHeader, d, newData}
+	result = rewritten
 }
 
 func truncated(err error) error {

@@ -55,6 +55,9 @@ func TestHTTPInitObservationKeySelection(t *testing.T) {
 			if out.Delivery() != plugin.DeliveryStreaming || (out.Head.Header.Get("ETag") == "") != (mode == "hot") {
 				t.Fatal("incorrect key selection or delivery policy", out.Delivery(), out.Head.Header)
 			}
+			want := map[string]outcome{"hot": streaming, "cold": keyMissing, "malformed": requestUnavailable, "budget": requestUnavailable, "encoded": unsupportedEncoding}[mode]
+			assertOutcomes(t, &p.stats, opInitPlayback, map[outcome]uint64{want: 1})
+			assertOutcomes(t, &p.stats, opUMP, nil)
 			wire := takeResponse(t, out)
 			got, err := io.ReadAll(wire.Body)
 			wire.Body.Close()
@@ -119,6 +122,11 @@ func TestHTTPInitEarlyResponseOrErrorKeepsUpload(t *testing.T) {
 				if readErr != nil || !bytes.Equal(got, input) || p.budget.Status().Used != 0 {
 					t.Fatal("early return disrupted the upload or reacquired budget", readErr, p.budget.Status())
 				}
+				want := requestUnavailable
+				if fail {
+					want = upstreamFailure
+				}
+				assertOutcomes(t, &p.stats, opInitPlayback, map[outcome]uint64{want: 1})
 			})
 		})
 	}

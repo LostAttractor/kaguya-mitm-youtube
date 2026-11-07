@@ -265,6 +265,14 @@ func TestHTTPAdBreakEncodingAndNoChange(t *testing.T) {
 					if budget.Status().Used != 0 {
 						t.Fatal(budget.Status())
 					}
+					want := notModified
+					switch plain {
+					case `{"adThrottled":false,"adSlots":[{}]}`:
+						want = rewritten
+					case `{"adThrottled":false}x`, `{"adThrottled":false,"adThrottled":true}`:
+						want = invalidData
+					}
+					assertOutcomes(t, &p.stats, opAdBreak, map[outcome]uint64{want: 1})
 				})
 			}
 		}
@@ -313,6 +321,18 @@ func TestHTTPAdBreakBypassWithoutReading(t *testing.T) {
 			if source.n != 0 || budget.Status().Peak != 0 {
 				t.Fatal("bypass read or buffered the body", source.n, budget.Status())
 			}
+			var want map[outcome]uint64
+			switch tc.name {
+			case "range", "content_range":
+				want = map[outcome]uint64{rangeBypass: 1}
+			case "status":
+				want = map[outcome]uint64{statusBypass: 1}
+			case "protobuf", "unknown_mime":
+				want = map[outcome]uint64{unsupportedResponse: 1}
+			case "too_large":
+				want = map[outcome]uint64{sizeLimit: 1}
+			}
+			assertOutcomes(t, &p.stats, opAdBreak, want)
 			got, err := io.ReadAll(resp.Body)
 			resp.Body.Close()
 			if err != nil || !bytes.Equal(got, input) || resp.Header.Get("ETag") != "old" {
@@ -343,6 +363,13 @@ func TestHTTPAdBreakFailureReplay(t *testing.T) {
 				if string(got) != want || !errors.Is(err, readErr) || resp.Header.Get("ETag") != etag || budget.Status().Used != 0 {
 					t.Fatal("incorrect replay/commit", string(got), err, resp.Header, budget.Status())
 				}
+				result := budgetExhausted
+				if limit > 1 && readErr != nil {
+					result = readFailure
+				} else if limit == 128<<20 && readErr == nil {
+					result = rewritten
+				}
+				assertOutcomes(t, &p.stats, opAdBreak, map[outcome]uint64{result: 1})
 			})
 		}
 	}
@@ -470,6 +497,9 @@ func TestFactoryReloadSharedState(t *testing.T) {
 		t.Fatal(err)
 	}
 	p, q := first.(*youtube), second.(*youtube)
+	p.stats.record(opPlayer, rewritten)
+	assertOutcomes(t, &p.stats, opPlayer, map[outcome]uint64{rewritten: 1})
+	assertOutcomes(t, &q.stats, opPlayer, nil)
 	if p.keys != q.keys {
 		t.Fatal("reload lost the shared cache")
 	}
@@ -547,6 +577,12 @@ func TestHTTPConfigObservedOnConsumption(t *testing.T) {
 				if source.n != 0 || budget.Status().Peak != 0 || p.keys.keys.Snapshot().Entries != 0 {
 					t.Fatal("Wrap consumed configuration eagerly", source.n, budget.Status())
 				}
+				requestOp, observationOp := opConfigRequest, opConfig
+				if endpoint == "log_event" {
+					requestOp, observationOp = opLogRequest, opLogEvent
+				}
+				assertOutcomes(t, &p.stats, requestOp, map[outcome]uint64{observing: 1})
+				assertOutcomes(t, &p.stats, observationOp, nil)
 				wire := takeResponse(t, out)
 				got, err := io.ReadAll(wire.Body)
 				wire.Body.Close()
@@ -554,6 +590,7 @@ func TestHTTPConfigObservedOnConsumption(t *testing.T) {
 				if err != nil || !bytes.Equal(got, data) || !ok || key != testKey || wire.Header.Get("ETag") != "old" || budget.Status().Used != 0 {
 					t.Fatal("incorrect observation or replay after consuming configuration", err, ok, budget.Status())
 				}
+				assertOutcomes(t, &p.stats, observationOp, map[outcome]uint64{keyObserved: 1})
 			})
 		}
 	}
@@ -567,12 +604,20 @@ func TestHTTPColdUMPAdmission(t *testing.T) {
 	}{
 		{"missing_request", func(*http.Request, *http.Response) {}, true},
 		{"encoded_request", func(r *http.Request, _ *http.Response) { r.Header.Set("Content-Encoding", "gzip") }, true},
+		{"multiple_request_encodings", func(r *http.Request, _ *http.Response) {
+			r.Header.Set("Content-Encoding", "identity")
+			r.Header.Add("Content-Encoding", "gzip")
+		}, true},
 		{"large_request", func(r *http.Request, _ *http.Response) { r.ContentLength = maxRequest + 1 }, true},
 		{"range", func(r *http.Request, _ *http.Response) { r.Header.Set("Range", "bytes=0-") }, false},
 		{"status", func(_ *http.Request, r *http.Response) { r.StatusCode = 206 }, false},
 		{"content_range", func(_ *http.Request, r *http.Response) { r.Header.Set("Content-Range", "bytes 0-2/3") }, false},
 		{"mime", func(_ *http.Request, r *http.Response) { r.Header.Set("Content-Type", "video/mp4") }, false},
 		{"encoding", func(_ *http.Request, r *http.Response) { r.Header.Set("Content-Encoding", "gzip") }, false},
+		{"multiple_response_encodings", func(_ *http.Request, r *http.Response) {
+			r.Header.Set("Content-Encoding", "identity")
+			r.Header.Add("Content-Encoding", "br")
+		}, false},
 		{"path", func(r *http.Request, _ *http.Response) { r.URL.Path = "/initplayback/extra" }, false},
 	} {
 		for _, flow := range []plugin.Flow{testFlow, {}} {
@@ -593,6 +638,28 @@ func TestHTTPColdUMPAdmission(t *testing.T) {
 				if (out.Delivery() == plugin.DeliveryStreaming) != tc.stream || source.n != 0 || budget.Status().Peak != 0 {
 					t.Fatal("incorrect cold-bypass admission or pre-read", out.Delivery(), source.n, budget.Status())
 				}
+				result := requestUnavailable
+				if !flow.Source.IsValid() {
+					result = clientUnidentified
+				} else if tc.name == "encoded_request" || tc.name == "multiple_request_encodings" {
+					result = unsupportedEncoding
+				}
+				switch tc.name {
+				case "range", "content_range":
+					result = rangeBypass
+				case "status":
+					result = statusBypass
+				case "mime":
+					result = unsupportedResponse
+				case "encoding", "multiple_response_encodings":
+					result = unsupportedEncoding
+				}
+				want := map[outcome]uint64{result: 1}
+				if tc.name == "path" {
+					want = nil
+				}
+				assertOutcomes(t, &p.stats, opInitPlayback, want)
+				assertOutcomes(t, &p.stats, opUMP, nil)
 				wire := takeResponse(t, out)
 				got, err := io.ReadAll(wire.Body)
 				wire.Body.Close()
@@ -679,7 +746,7 @@ func TestHTTPProtocolStages(t *testing.T) {
 			}
 		}
 	}
-	want := map[string]uint64{"memory_transform": 2, "ump_control_buffer": 2, "ump_control_transform": 2}
+	want := map[string]uint64{"memory_transform": 1, "ump_control_buffer": 2, "ump_control_transform": 2}
 	if !reflect.DeepEqual(counts, want) {
 		t.Fatal("protocol stages are duplicated, missing, or include host measurements", counts)
 	}

@@ -21,6 +21,7 @@ type youtube struct {
 	keys        *keyState
 	release     func() error
 	observation protocolObservation
+	stats       diagnostics
 }
 
 type protocolObservation struct {
@@ -81,7 +82,7 @@ func Configure(spec plugin.Spec) (plugin.Factory, error) {
 				Name: "protocol_stage_duration_seconds",
 				Help: "YouTube protocol stage wall-clock duration, excluding host snapshot and transport time.",
 			}, []string{"stage"})
-			if err := services.Metrics.Register(p.observation.stages); err != nil {
+			if err := services.Metrics.Register(p); err != nil {
 				_ = p.Close()
 				return nil, err
 			}
@@ -101,4 +102,6 @@ func (*youtube) Plan() plugin.Plan {
 func (p *youtube) Close() error { return p.release() }
 
 var _ plugin.HTTPPlugin = (*youtube)(nil)
+var _ plugin.Reporter = (*youtube)(nil)
+var _ prometheus.Collector = (*youtube)(nil)
 var _ io.Closer = (*youtube)(nil)
