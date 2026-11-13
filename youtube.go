@@ -14,7 +14,12 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-var Plugin = plugin.Definition{Configure: Configure}
+var Plugin = plugin.Definition{
+	Configure: Configure,
+	Resources: func(context.Context, plugin.Spec, plugin.Services) (plugin.Resources, error) {
+		return plugin.Resources{Plan: new(plan())}, nil
+	},
+}
 
 type youtube struct {
 	budget      *membuffer.Budget
@@ -91,7 +96,9 @@ func Configure(spec plugin.Spec) (plugin.Factory, error) {
 	}, nil
 }
 
-func (*youtube) Plan() plugin.Plan {
+func (*youtube) Plan() plugin.Plan { return plan() }
+
+func plan() plugin.Plan {
 	var scope plugin.Scope
 	for _, host := range []string{"youtubei.googleapis.com", "youtubei-att.googleapis.com", "*.googlevideo.com"} {
 		scope = append(scope, plugin.HostRule{Host: host, Ports: []uint16{443}})

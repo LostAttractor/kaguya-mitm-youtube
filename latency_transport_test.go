@@ -363,7 +363,7 @@ func newLatencyNetwork(t testing.TB, proto int, mode string) *latencyNetwork {
 	n := &latencyNetwork{mode: mode, proto: proto, budget: membuffer.NewBudget(128 << 20)}
 	a, roots := latencyAuthority(t)
 	if mode != "direct" {
-		definition := plugin.Definition{Configure: func(spec plugin.Spec) (plugin.Factory, error) {
+		definition := plugin.Definition{Resources: Plugin.Resources, Configure: func(spec plugin.Spec) (plugin.Factory, error) {
 			factory, err := Configure(spec)
 			return func(ctx context.Context, services plugin.Services) (plugin.Plugin, error) {
 				p, err := factory(ctx, services)
