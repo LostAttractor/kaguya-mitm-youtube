@@ -83,6 +83,22 @@ func takeResponse(t testing.TB, response *plugin.Response) *http.Response {
 	return r
 }
 
+func assertPassthrough(t *testing.T, method string, resp *http.Response, original []byte) {
+	t.Helper()
+	defer resp.Body.Close()
+	want := original
+	if method == http.MethodHead {
+		if resp.Body != http.NoBody || resp.ContentLength != int64(len(original)) {
+			t.Fatalf("HEAD body or representation length changed: %T, %d", resp.Body, resp.ContentLength)
+		}
+		want = nil
+	}
+	got, err := io.ReadAll(resp.Body)
+	if err != nil || !bytes.Equal(got, want) || resp.Header.Get("ETag") != "old" {
+		t.Fatalf("%s bypass: body=%q, ETag=%q, err=%v", method, got, resp.Header.Get("ETag"), err)
+	}
+}
+
 func TestHTTPConfigToEncryptedPlayback(t *testing.T) {
 	budget := membuffer.NewBudget(128 << 20)
 	p := &youtube{budget: budget, keys: newKeyState()}
@@ -181,12 +197,7 @@ func TestHTTPExactScopeAndConservativeBypass(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp := takeResponse(t, result)
-		got, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if err != nil || !bytes.Equal(got, input) || resp.Header.Get("ETag") != "old" {
-			t.Fatal("expected passthrough", err)
-		}
+		assertPassthrough(t, r.Method, takeResponse(t, result), input)
 		if budget.Status().Used != 0 {
 			t.Fatal(budget.Status())
 		}
@@ -333,11 +344,7 @@ func TestHTTPAdBreakBypassWithoutReading(t *testing.T) {
 				want = map[outcome]uint64{sizeLimit: 1}
 			}
 			assertOutcomes(t, &p.stats, opAdBreak, want)
-			got, err := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			if err != nil || !bytes.Equal(got, input) || resp.Header.Get("ETag") != "old" {
-				t.Fatal("bypass did not pass through original data", err)
-			}
+			assertPassthrough(t, r.Method, resp, input)
 		})
 	}
 }
