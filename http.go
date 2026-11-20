@@ -14,66 +14,52 @@ import (
 	"github.com/daeuniverse/dae/pkg/membuffer"
 )
 
-type endpoint uint8
-
-const (
-	otherEndpoint endpoint = iota
-	playerEndpoint
-	watchEndpoint
-	configEndpoint
-	logEndpoint
-	initEndpoint
-	adBreakEndpoint
-)
-
-func classify(r *http.Request) endpoint {
+func classifyRequest(r *http.Request) operation {
 	if r == nil || r.URL == nil || r.URL.User != nil || r.URL.Scheme != "https" || r.URL.Port() != "" && r.URL.Port() != "443" {
-		return otherEndpoint
+		return opUnmatched
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodPost {
-		return otherEndpoint
+		return opUnmatched
 	}
 	host := strings.ToLower(strings.TrimSuffix(r.URL.Hostname(), "."))
 	path := r.URL.EscapedPath()
 	if strings.HasSuffix(host, ".googlevideo.com") && len(host) > len(".googlevideo.com") {
 		if path == "/initplayback" && r.Method == http.MethodPost {
-			return initEndpoint
+			return opInitPlayback
 		}
-		return otherEndpoint
+		return opUnmatched
 	}
 	if host != "youtubei.googleapis.com" && host != "youtubei-att.googleapis.com" {
-		return otherEndpoint
+		return opUnmatched
 	}
 	switch path {
 	case "/youtubei/v1/player/ad_break":
 		if r.Method == http.MethodPost {
-			return adBreakEndpoint
+			return opAdBreak
 		}
-		return otherEndpoint
+		return opUnmatched
 	case "/youtubei/v1/player":
-		return playerEndpoint
+		return opPlayer
 	case "/youtubei/v1/get_watch":
-		return watchEndpoint
+		return opWatch
 	case "/youtubei/v1/config":
-		return configEndpoint
+		return opConfigRequest
 	case "/youtubei/v1/log_event":
-		return logEndpoint
+		return opLogRequest
 	default:
-		return otherEndpoint
+		return opUnmatched
 	}
 }
 
 func (p *youtube) Wrap(flow plugin.Flow, next plugin.Handler) plugin.Handler {
 	return func(e *plugin.Exchange) (*plugin.Response, error) {
 		r := e.Request.Head
-		path := classify(r)
-		if path == otherEndpoint {
+		op := classifyRequest(r)
+		if op == opUnmatched {
 			return next(e)
 		}
 		result := notModified
-		if op := requestOperation(path); op != operationCount {
-			defer func() { p.stats.record(op, result) }()
-		}
+		defer func() { p.stats.record(op, result) }()
 		if r.Header.Get("Range") != "" {
 			result = rangeBypass
 			response, err := next(e)
@@ -83,14 +69,14 @@ func (p *youtube) Wrap(flow plugin.Flow, next plugin.Handler) plugin.Handler {
 			return response, err
 		}
 		client, identified := identify(flow, r)
-		if path == logEndpoint && identified && p.keys.shouldRefresh(client, time.Now()) {
+		if op == opLogRequest && identified && p.keys.shouldRefresh(client, time.Now()) {
 			r.Header.Del("X-Youtube-Hot-Hash-Data")
 		}
 		var key keyMaterial
 		var hasKey bool
 		var stop func()
 		keyResult := requestUnavailable
-		if path == initEndpoint {
+		if op == opInitPlayback {
 			switch {
 			case !identified:
 				keyResult = clientUnidentified
@@ -130,7 +116,7 @@ func (p *youtube) Wrap(flow plugin.Flow, next plugin.Handler) plugin.Handler {
 			result = rangeBypass
 			return response, nil
 		}
-		if path == initEndpoint {
+		if op == opInitPlayback {
 			media, _, err := mime.ParseMediaType(head.Header.Get("Content-Type"))
 			if err != nil || media != "application/vnd.yt-ump" {
 				result = unsupportedResponse
@@ -163,7 +149,7 @@ func (p *youtube) Wrap(flow plugin.Flow, next plugin.Handler) plugin.Handler {
 			return response, nil
 		}
 		jsonBody, valid := bodyType(head.Header.Get("Content-Type"))
-		if !valid || path == adBreakEndpoint && !jsonBody || path == watchEndpoint && jsonBody {
+		if !valid || op == opAdBreak && !jsonBody || op == opWatch && jsonBody {
 			result = unsupportedResponse
 			return response, nil
 		}
@@ -176,7 +162,7 @@ func (p *youtube) Wrap(flow plugin.Flow, next plugin.Handler) plugin.Handler {
 			result = sizeLimit
 			return response, nil
 		}
-		if path == configEndpoint || path == logEndpoint {
+		if op == opConfigRequest || op == opLogRequest {
 			if jsonBody {
 				result = unsupportedResponse
 				return response, nil
@@ -185,15 +171,15 @@ func (p *youtube) Wrap(flow plugin.Flow, next plugin.Handler) plugin.Handler {
 				result = clientUnidentified
 				return response, nil
 			}
-			op := opConfig
-			if path == logEndpoint {
-				op = opLogEvent
+			observation := opConfig
+			if op == opLogRequest {
+				observation = opLogEvent
 			}
-			p.observeConfiguration(r.Context(), response, client, encoding, op)
+			p.observeConfiguration(r.Context(), response, client, encoding, observation)
 			result = observing
 			return response, nil
 		}
-		result = p.rewriteResponse(r.Context(), response, path, jsonBody, encoding)
+		result = p.rewriteResponse(r.Context(), response, op, jsonBody, encoding)
 		return response, nil
 	}
 }
@@ -219,7 +205,7 @@ func (p *youtube) observeConfiguration(ctx context.Context, response *plugin.Res
 	})
 }
 
-func (p *youtube) rewriteResponse(ctx context.Context, response *plugin.Response, path endpoint, jsonBody bool, encoding string) outcome {
+func (p *youtube) rewriteResponse(ctx context.Context, response *plugin.Response, op operation, jsonBody bool, encoding string) outcome {
 	snapshot, err := response.Body().Snapshot(ctx, maxBody)
 	if err != nil {
 		snapshot.Close()
@@ -234,11 +220,11 @@ func (p *youtube) rewriteResponse(ctx context.Context, response *plugin.Response
 		return errorOutcome(err, invalidData)
 	}
 	var changed bool
-	if path == adBreakEndpoint {
+	if op == opAdBreak {
 		data, changed, err = rewriteAdBreakJSON(data, w)
 	} else {
 		kind := kindPlayer
-		if path == watchEndpoint {
+		if op == opWatch {
 			kind = kindWatch
 		}
 		data, changed, err = rewriteMessage(data, kind, jsonBody, w)

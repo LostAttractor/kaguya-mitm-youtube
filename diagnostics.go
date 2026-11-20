@@ -24,6 +24,7 @@ const (
 	opLogEvent
 	opUMP
 	operationCount
+	opUnmatched = operationCount
 )
 
 var operations = [operationCount]struct{ name, unit string }{
@@ -156,24 +157,5 @@ func errorOutcome(err error, fallback outcome) outcome {
 		return invalidData
 	default:
 		return fallback
-	}
-}
-
-func requestOperation(path endpoint) operation {
-	switch path {
-	case playerEndpoint:
-		return opPlayer
-	case watchEndpoint:
-		return opWatch
-	case adBreakEndpoint:
-		return opAdBreak
-	case initEndpoint:
-		return opInitPlayback
-	case configEndpoint:
-		return opConfigRequest
-	case logEndpoint:
-		return opLogRequest
-	default:
-		return operationCount
 	}
 }
