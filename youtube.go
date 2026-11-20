@@ -19,6 +19,7 @@ var Plugin = plugin.Definition{
 	Resources: func(context.Context, plugin.Spec, plugin.Services) (plugin.Resources, error) {
 		return plugin.Resources{Plan: new(plan())}, nil
 	},
+	Commands: Commands,
 }
 
 type youtube struct {
