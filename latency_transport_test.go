@@ -363,21 +363,26 @@ func newLatencyNetwork(t testing.TB, proto int, mode string) *latencyNetwork {
 	n := &latencyNetwork{mode: mode, proto: proto, budget: membuffer.NewBudget(128 << 20)}
 	a, roots := latencyAuthority(t)
 	if mode != "direct" {
-		definition := plugin.Definition{Resources: Plugin.Resources, Configure: func(spec plugin.Spec) (plugin.Factory, error) {
-			factory, err := Configure(spec)
-			return func(ctx context.Context, services plugin.Services) (plugin.Plugin, error) {
-				p, err := factory(ctx, services)
+		definition := plugin.Definition{Configure: func(spec plugin.Spec) (plugin.Configured, error) {
+			cfg, err := Configure(spec)
+			if err != nil {
+				return plugin.Configured{}, err
+			}
+			build := cfg.Build
+			cfg.Build = func(ctx context.Context, services plugin.RuntimeServices) (plugin.Plugin, error) {
+				p, err := build(ctx, services)
 				if err != nil {
 					return nil, err
 				}
 				return &latencyPlugin{p.(plugin.HTTPPlugin), mode != "host", n}, nil
-			}, err
+			}
+			return cfg, nil
 		}}
 		configured, err := pluginhost.Configure(map[string]plugin.Definition{"youtube": definition}, []plugin.Spec{{ID: "youtube", Type: "youtube", Config: &config_parser.Section{Name: "youtube"}}})
 		if err != nil {
 			t.Fatal(err)
 		}
-		n.host, err = mitm.Load(t.Context(), configured, mitm.Options{Authority: a, BodyMemory: n.budget, UpstreamTLSConfig: &tls.Config{RootCAs: roots}}, plugin.Services{}, nil)
+		n.host, err = mitm.Load(t.Context(), configured, mitm.Options{Authority: a, BodyMemory: n.budget, UpstreamTLSConfig: &tls.Config{RootCAs: roots}}, plugin.ResourceServices{}, plugin.RuntimeServices{}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

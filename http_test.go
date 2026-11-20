@@ -47,8 +47,9 @@ func execute(t testing.TB, p *youtube, url string, requestBody []byte, response 
 	if err != nil {
 		t.Fatal(err)
 	}
+	req, forward := plugin.NewHostRequest(r, plugin.RequestOptions{Budget: p.budget})
 	h := p.Wrap(testFlow, func(e *plugin.Exchange) (*plugin.Response, error) {
-		wire := forwardRequest(t, e)
+		wire := forwardRequest(t, forward)
 		if wire.Body != nil {
 			got, err := io.ReadAll(wire.Body)
 			wire.Body.Close()
@@ -58,16 +59,16 @@ func execute(t testing.TB, p *youtube, url string, requestBody []byte, response 
 		}
 		return e.NewResponse(response), nil
 	})
-	out, err := h(&plugin.Exchange{Request: plugin.NewRequest(r, p.budget)})
+	out, err := h(&plugin.Exchange{Request: req})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return takeResponse(t, out)
 }
 
-func forwardRequest(t testing.TB, e *plugin.Exchange) *http.Request {
+func forwardRequest(t testing.TB, forward func() (*http.Request, error)) *http.Request {
 	t.Helper()
-	r, err := e.Request.Forward()
+	r, err := forward()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +77,7 @@ func forwardRequest(t testing.TB, e *plugin.Exchange) *http.Request {
 
 func takeResponse(t testing.TB, response *plugin.Response) *http.Response {
 	t.Helper()
-	r, _, err := response.TakeHTTP()
+	r, _, err := plugin.TakeHTTPResponse(response)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -488,18 +489,18 @@ func TestFactoryReloadSharedState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	factory, err := Configure(plugin.Spec{ID: "youtube", Type: "youtube", Config: sections[0]})
+	configured, err := Configure(plugin.Spec{ID: "youtube", Type: "youtube", Config: sections[0]})
 	if err != nil {
 		t.Fatal(err)
 	}
 	pool := new(pluginhost.StatePool)
 	defer pool.Close()
-	services := plugin.Services{BodyMemory: membuffer.NewBudget(128 << 20), SharedStates: pool}
-	first, err := factory(t.Context(), services)
+	services := plugin.RuntimeServices{BodyMemory: membuffer.NewBudget(128 << 20), SharedStates: pool}
+	first, err := configured.Build(t.Context(), services)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := factory(t.Context(), services)
+	second, err := configured.Build(t.Context(), services)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -520,12 +521,12 @@ func TestFactoryReloadSharedState(t *testing.T) {
 		t.Fatal("closing the old instance cleared the new instance's key")
 	}
 	q.Close()
-	if _, err := factory(t.Context(), plugin.Services{}); err == nil {
+	if _, err := configured.Build(t.Context(), plugin.RuntimeServices{}); err == nil {
 		t.Fatal("missing budget was allowed")
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := factory(ctx, services); !errors.Is(err, context.Canceled) {
+	if _, err := configured.Build(ctx, services); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 	bad, _ := config_parser.Parse("youtube { mystery: true }")
@@ -540,14 +541,15 @@ func TestHTTPColdStartHeaderRefresh(t *testing.T) {
 		r, _ := http.NewRequestWithContext(t.Context(), "POST", "https://youtubei.googleapis.com/youtubei/v1/log_event", strings.NewReader("request"))
 		r.Header.Set("X-Youtube-Hot-Hash-Data", "hash")
 		r.Header.Set("Authorization", "private fixture")
+		req, forward := plugin.NewHostRequest(r, plugin.RequestOptions{Budget: p.budget})
 		h := p.Wrap(testFlow, func(e *plugin.Exchange) (*plugin.Response, error) {
 			if (e.Request.Head.Header.Get("X-Youtube-Hot-Hash-Data") == "") != (i == 0) || e.Request.Head.Header.Get("Authorization") != "private fixture" {
 				t.Error("incorrect refresh request headers")
 			}
-			forwardRequest(t, e).Body.Close()
+			forwardRequest(t, forward).Body.Close()
 			return e.NewResponse(testResponse(nil, "application/x-protobuf")), nil
 		})
-		resp, err := h(&plugin.Exchange{Request: plugin.NewRequest(r, p.budget)})
+		resp, err := h(&plugin.Exchange{Request: req})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -711,11 +713,11 @@ func TestHTTPProtocolStages(t *testing.T) {
 	registry := prometheus.NewRegistry()
 	logger, hook := logtest.NewNullLogger()
 	logger.SetLevel(logrus.DebugLevel)
-	factory, err := Configure(plugin.Spec{Config: &config_parser.Section{Name: "youtube"}})
+	configured, err := Configure(plugin.Spec{Config: &config_parser.Section{Name: "youtube"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	instance, err := factory(t.Context(), plugin.Services{BodyMemory: membuffer.NewBudget(maxWork), Metrics: registry, Logger: logrus.NewEntry(logger)})
+	instance, err := configured.Build(t.Context(), plugin.RuntimeServices{BodyMemory: membuffer.NewBudget(maxWork), Metrics: registry, Logger: logrus.NewEntry(logger)})
 	if err != nil {
 		t.Fatal(err)
 	}

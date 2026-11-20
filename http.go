@@ -97,15 +97,17 @@ func (p *youtube) Wrap(flow plugin.Flow, next plugin.Handler) plugin.Handler {
 			case !identityEncoding(r.Header.Values("Content-Encoding")...):
 				keyResult = unsupportedEncoding
 			default:
-				stop = e.Request.Body().Observe(maxRequest, func(data []byte) {
+				if obsStop, err := e.Request.Body().Observe(maxRequest, func(data []byte) {
 					if encrypted, err := requestKey(data); err == nil {
 						key, hasKey = p.keys.selectKey(client, encrypted, time.Now())
 						if !hasKey {
 							keyResult = keyMissing
 						}
 					}
-				})
-				defer stop()
+				}); err == nil {
+					stop = obsStop
+					defer stop()
+				}
 			}
 		}
 		response, err := next(e)
@@ -153,7 +155,11 @@ func (p *youtube) Wrap(flow plugin.Flow, next plugin.Handler) plugin.Handler {
 				}
 				result = streaming
 			}
-			response.SetDelivery(plugin.DeliveryStreaming)
+			if err := response.SetDelivery(plugin.DeliveryStreaming); err != nil {
+				result = errorOutcome(err, processingFailure)
+				_ = response.Close()
+				return nil, err
+			}
 			return response, nil
 		}
 		jsonBody, valid := bodyType(head.Header.Get("Content-Type"))
@@ -193,7 +199,7 @@ func (p *youtube) Wrap(flow plugin.Flow, next plugin.Handler) plugin.Handler {
 }
 
 func (p *youtube) observeConfiguration(ctx context.Context, response *plugin.Response, client clientID, encoding string, op operation) {
-	response.Body().Observe(maxBody, func(data []byte) {
+	_, _ = response.Body().Observe(maxBody, func(data []byte) {
 		result := unrecognized
 		defer func() { p.stats.record(op, result) }()
 		w := &workspace{ctx: ctx, budget: p.budget, used: int64(cap(data))}
@@ -214,7 +220,7 @@ func (p *youtube) observeConfiguration(ctx context.Context, response *plugin.Res
 }
 
 func (p *youtube) rewriteResponse(ctx context.Context, response *plugin.Response, path endpoint, jsonBody bool, encoding string) outcome {
-	snapshot, err := response.Body().Snapshot(maxBody)
+	snapshot, err := response.Body().Snapshot(ctx, maxBody)
 	if err != nil {
 		snapshot.Close()
 		return errorOutcome(err, readFailure)
@@ -251,7 +257,9 @@ func (p *youtube) rewriteResponse(ctx context.Context, response *plugin.Response
 		return errorOutcome(err, processingFailure)
 	}
 	defer view.Close()
-	response.Body().Replace(view)
+	if err := response.Body().Replace(view); err != nil {
+		return errorOutcome(err, processingFailure)
+	}
 	return rewritten
 }
 

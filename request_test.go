@@ -39,8 +39,9 @@ func TestHTTPInitObservationKeySelection(t *testing.T) {
 			if mode != "cold" {
 				p.keys.observe(client, observedKey{sha256.Sum256(id), testKey, time.Hour}, time.Now())
 			}
+			req, forward := plugin.NewHostRequest(r, plugin.RequestOptions{Budget: p.budget})
 			next := func(e *plugin.Exchange) (*plugin.Response, error) {
-				wire := forwardRequest(t, e)
+				wire := forwardRequest(t, forward)
 				defer wire.Body.Close()
 				got := make([]byte, len(input))
 				if _, err := io.ReadFull(wire.Body, got); err != nil || !bytes.Equal(got, input) {
@@ -48,7 +49,7 @@ func TestHTTPInitObservationKeySelection(t *testing.T) {
 				}
 				return e.NewResponse(testResponse(frame(21, []byte("media")), "application/vnd.yt-ump")), nil
 			}
-			out, err := p.Wrap(testFlow, next)(&plugin.Exchange{Request: plugin.NewRequest(r, p.budget)})
+			out, err := p.Wrap(testFlow, next)(&plugin.Exchange{Request: req})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -86,8 +87,9 @@ func TestHTTPInitEarlyResponseOrErrorKeepsUpload(t *testing.T) {
 				var readErr error
 				readDone := make(chan struct{})
 				failure := errors.New("early upstream failure")
+				req, forward := plugin.NewHostRequest(r, plugin.RequestOptions{Budget: p.budget})
 				next := func(e *plugin.Exchange) (*plugin.Response, error) {
-					wire := forwardRequest(t, e)
+					wire := forwardRequest(t, forward)
 					wg.Go(func() {
 						defer close(readDone)
 						defer wire.Body.Close()
@@ -100,7 +102,7 @@ func TestHTTPInitEarlyResponseOrErrorKeepsUpload(t *testing.T) {
 					return e.NewResponse(testResponse([]byte("original"), "application/vnd.yt-ump")), nil
 				}
 				t.Cleanup(func() { source.close(); wg.Wait() })
-				out, err := p.Wrap(testFlow, next)(&plugin.Exchange{Request: plugin.NewRequest(r, p.budget)})
+				out, err := p.Wrap(testFlow, next)(&plugin.Exchange{Request: req})
 				if fail {
 					if !errors.Is(err, failure) || out != nil {
 						t.Fatal("early error was not propagated", err)

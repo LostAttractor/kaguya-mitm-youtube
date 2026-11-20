@@ -34,15 +34,16 @@ func TestEncryptedPlaybackOverHTTP2AndHTTP3(t *testing.T) {
 				business := r.Clone(r.Context())
 				business.URL.Scheme = "https"
 				business.URL.Host = "rr1.googlevideo.com"
+				req, forward := plugin.NewHostRequest(business, plugin.RequestOptions{Budget: budget})
 				result, err := p.Wrap(testFlow, func(e *plugin.Exchange) (*plugin.Response, error) {
-					wire := forwardRequest(t, e)
+					wire := forwardRequest(t, forward)
 					_, err := io.Copy(io.Discard, wire.Body)
 					wire.Body.Close()
 					if err != nil {
 						return nil, err
 					}
 					return e.NewResponse(testResponse(upstream, "application/vnd.yt-ump")), nil
-				})(&plugin.Exchange{Request: plugin.NewRequest(business, budget)})
+				})(&plugin.Exchange{Request: req})
 				if err != nil {
 					t.Error(err)
 					http.Error(w, "fixture failed", 500)

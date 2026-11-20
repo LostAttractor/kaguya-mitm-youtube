@@ -117,9 +117,10 @@ func TestLatencyInitPlaybackRequestTail(t *testing.T) {
 						t.Error("budget was not released after request cleanup", budget.Status())
 					}
 				})
+				req, forward := plugin.NewHostRequest(r, plugin.RequestOptions{Budget: budget})
 				next := plugin.Handler(func(e *plugin.Exchange) (*plugin.Response, error) {
 					close(entered)
-					wire := forwardRequest(t, e)
+					wire := forwardRequest(t, forward)
 					defer wire.Body.Close()
 					got, err := io.ReadAll(wire.Body)
 					if err != nil || !bytes.Equal(got, input) {
@@ -133,7 +134,7 @@ func TestLatencyInitPlaybackRequestTail(t *testing.T) {
 				}
 				wg.Go(func() {
 					defer close(done)
-					if _, err := handler(&plugin.Exchange{Request: plugin.NewRequest(r, budget)}); err != nil {
+					if _, err := handler(&plugin.Exchange{Request: req}); err != nil {
 						t.Error(err)
 					}
 				})

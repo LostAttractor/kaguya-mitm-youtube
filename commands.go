@@ -3,13 +3,11 @@
 package youtube
 
 import (
-	"encoding/json/v2"
 	"fmt"
 	"strings"
 
 	"github.com/daeuniverse/dae/api"
-	"github.com/daeuniverse/dae/client/cli"
-	"github.com/daeuniverse/dae/component/plugin"
+	"github.com/daeuniverse/dae/client/plugincli"
 	"github.com/daeuniverse/dae/pkg/clitable"
 	"github.com/daeuniverse/dae/pkg/terminaltext"
 	"github.com/jedib0t/go-pretty/v6/table"
@@ -18,16 +16,13 @@ import (
 )
 
 // Commands provides the youtube status subcommand for `dae plugins youtube`.
-func Commands(services plugin.CommandServices) []*cobra.Command {
-	if services.Status == nil {
-		return nil
-	}
+func Commands(services plugincli.Services) []*cobra.Command {
 	return []*cobra.Command{newStatusCommand(services.Status)}
 }
 
-func newStatusCommand(fetch cli.MITMSource) *cobra.Command {
-	command := cli.NewReportCommand(fetch, func(cmd *cobra.Command, snapshot api.PluginStatus, theme clitable.Theme) error {
-		rendered, err := renderYouTubeStatus(snapshot.Plugins, theme)
+func newStatusCommand(fetch plugincli.StatusSource) *cobra.Command {
+	command := plugincli.NewStatusCommand[diagnosticReport](fetch, func(cmd *cobra.Command, _ api.PluginStatus, instances []plugincli.DecodedInstance[diagnosticReport], theme clitable.Theme) error {
+		rendered, err := renderYouTubeStatus(instances, theme)
 		if err != nil {
 			return err
 		}
@@ -41,17 +36,7 @@ func newStatusCommand(fetch cli.MITMSource) *cobra.Command {
 	return command
 }
 
-func renderYouTubeStatus(instances []api.PluginInstanceStatus, theme clitable.Theme) (string, error) {
-	var ytInstances []api.PluginInstanceStatus
-	for _, inst := range instances {
-		if inst.Type == "youtube" || inst.Type == "" {
-			ytInstances = append(ytInstances, inst)
-		}
-	}
-	if len(ytInstances) == 0 {
-		return "YouTube: no configured instances", nil
-	}
-
+func renderYouTubeStatus(instances []plugincli.DecodedInstance[diagnosticReport], theme clitable.Theme) (string, error) {
 	colorOutcome := func(name string) string {
 		switch name {
 		case "rewritten", "key_observed":
@@ -67,37 +52,31 @@ func renderYouTubeStatus(instances []api.PluginInstanceStatus, theme clitable.Th
 		}
 	}
 
-	blocks := make([]string, 0, len(ytInstances))
-	for _, inst := range ytInstances {
-		id := terminaltext.Line(inst.ID)
+	cols := []clitable.Column{
+		{Header: "OPERATION", Align: text.AlignLeft, MinWidth: 10, HardMinWidth: 8},
+		{Header: "UNIT", Align: text.AlignLeft, DropGroup: 1},
+		{Header: "OUTCOME", Align: text.AlignLeft, MinWidth: 12, HardMinWidth: 10},
+		{Header: "COUNT", Align: text.AlignLeft},
+	}
+	var blocks []string
+	for _, inst := range instances {
+		if inst.Status.Type != "youtube" && inst.Status.Type != "" {
+			continue
+		}
+		id := terminaltext.Line(inst.Status.ID)
 		title := "YouTube"
 		if id != "" {
 			title = fmt.Sprintf("YouTube (%s)", id)
 		}
-		hasDetails := cli.HasDetails(inst.Details)
-		if !inst.Enabled && !hasDetails {
+		if !inst.Status.Enabled && !inst.HasDetails {
 			blocks = append(blocks, theme.Section(title)+"\n"+theme.Dim("disabled"))
 			continue
 		}
-		if !hasDetails {
-			return "", fmt.Errorf("plugins.%s: YouTube status unavailable; plugin details require administrator access", inst.ID)
-		}
-		var rep diagnosticReport
-		if err := json.Unmarshal(inst.Details, &rep); err != nil {
-			return "", fmt.Errorf("plugins.%s: invalid YouTube status: %w", inst.ID, err)
-		}
-		if len(rep.Operations) == 0 {
-			blocks = append(blocks, theme.Section(title)+"\n"+theme.Dim("No recorded operations yet."))
-			continue
-		}
-		cols := []clitable.Column{
-			{Header: "OPERATION", Align: text.AlignLeft, MinWidth: 10, HardMinWidth: 8},
-			{Header: "UNIT", Align: text.AlignLeft, DropGroup: 1},
-			{Header: "OUTCOME", Align: text.AlignLeft, MinWidth: 12, HardMinWidth: 10},
-			{Header: "COUNT", Align: text.AlignLeft},
+		if !inst.HasDetails {
+			return "", fmt.Errorf("plugins.%s: YouTube status unavailable; plugin details require administrator access", id)
 		}
 		var rows []table.Row
-		for _, op := range rep.Operations {
+		for _, op := range inst.Report.Operations {
 			opName := terminaltext.Line(op.Operation)
 			unit := terminaltext.Line(op.Unit)
 			for i, out := range op.Outcomes {
@@ -118,6 +97,9 @@ func renderYouTubeStatus(instances []api.PluginInstanceStatus, theme clitable.Th
 			continue
 		}
 		blocks = append(blocks, theme.Section(title)+"\n"+theme.AdaptiveTable(cols, rows))
+	}
+	if len(blocks) == 0 {
+		return "YouTube: no configured instances", nil
 	}
 	return strings.Join(blocks, "\n\n"), nil
 }

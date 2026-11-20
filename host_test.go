@@ -43,10 +43,10 @@ func TestPublicHostComposition(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := configured.LoadResources(t.Context(), plugin.Services{}); err != nil {
+	if _, err := configured.LoadResources(t.Context(), plugin.ResourceServices{}); err != nil {
 		t.Fatalf("static plan preparation required live services: %v", err)
 	}
-	host, err := mitm.Load(t.Context(), configured, mitm.Options{Authority: authority}, plugin.Services{BaseDir: dir, PrepareClient: &http.Client{Transport: noPreparationNetwork{t}}}, nil)
+	host, err := mitm.Load(t.Context(), configured, mitm.Options{Authority: authority}, plugin.ResourceServices{BaseDir: dir, HTTPClient: &http.Client{Transport: noPreparationNetwork{t}}}, plugin.RuntimeServices{BaseDir: dir}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

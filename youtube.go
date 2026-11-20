@@ -16,10 +16,7 @@ import (
 
 var Plugin = plugin.Definition{
 	Configure: Configure,
-	Resources: func(context.Context, plugin.Spec, plugin.Services) (plugin.Resources, error) {
-		return plugin.Resources{Plan: new(plan())}, nil
-	},
-	Commands: Commands,
+	Commands:  Commands,
 }
 
 type youtube struct {
@@ -54,57 +51,48 @@ func (o *protocolObservation) event(name string) {
 	}
 }
 
-func Configure(spec plugin.Spec) (plugin.Factory, error) {
-	if err := plugin.DecodeSettings(spec.Config, &struct{}{}); err != nil {
-		return nil, err
+func Configure(spec plugin.Spec) (plugin.Configured, error) {
+	if err := plugin.DecodeEmptySettings(spec.Config); err != nil {
+		return plugin.Configured{}, err
 	}
-	return func(ctx context.Context, services plugin.Services) (plugin.Plugin, error) {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if services.BodyMemory == nil {
-			return nil, errors.New("youtube requires body memory budget")
-		}
-		p := &youtube{budget: services.BodyMemory}
-		if services.SharedStates == nil {
-			p.keys = newKeyState()
-			p.release = p.keys.Close
-		} else {
-			state, release, err := services.SharedStates.Acquire(ctx, "youtube-keys-v1", func() (io.Closer, error) { return newKeyState(), nil })
+	return plugin.Configured{
+		Plan: plan(),
+		Build: func(ctx context.Context, services plugin.RuntimeServices) (plugin.Plugin, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if services.BodyMemory == nil {
+				return nil, errors.New("youtube requires body memory budget")
+			}
+			keys, release, err := plugin.AcquireSharedState(ctx, services.SharedStates, "youtube-keys-v1", func() (*keyState, error) {
+				return newKeyState(), nil
+			})
 			if err != nil {
 				return nil, err
 			}
-			var ok bool
-			p.keys, ok = state.(*keyState)
-			if !ok {
-				_ = release()
-				return nil, errors.New("incompatible youtube shared state")
+			p := &youtube{budget: services.BodyMemory, keys: keys, release: release}
+			p.observation.logger = services.Logger
+			if services.Metrics != nil {
+				p.observation.stages = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+					Name: "protocol_stage_duration_seconds",
+					Help: "YouTube protocol stage wall-clock duration, excluding host snapshot and transport time.",
+				}, []string{"stage"})
+				if err := services.Metrics.Register(p); err != nil {
+					_ = p.Close()
+					return nil, err
+				}
 			}
-			p.release = release
-		}
-		p.observation.logger = services.Logger
-		if services.Metrics != nil {
-			p.observation.stages = prometheus.NewHistogramVec(prometheus.HistogramOpts{
-				Name: "protocol_stage_duration_seconds",
-				Help: "YouTube protocol stage wall-clock duration, excluding host snapshot and transport time.",
-			}, []string{"stage"})
-			if err := services.Metrics.Register(p); err != nil {
-				_ = p.Close()
-				return nil, err
-			}
-		}
-		return p, nil
+			return p, nil
+		},
 	}, nil
 }
-
-func (*youtube) Plan() plugin.Plan { return plan() }
 
 func plan() plugin.Plan {
 	var scope plugin.Scope
 	for _, host := range []string{"youtubei.googleapis.com", "youtubei-att.googleapis.com", "*.googlevideo.com"} {
 		scope = append(scope, plugin.HostRule{Host: host, Ports: []uint16{443}})
 	}
-	return plugin.Plan{Scopes: []plugin.HTTPScope{{Scope: scope, PreserveRoute: true}}}
+	return plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: scope, PreserveRoute: true}}}
 }
 
 func (p *youtube) Close() error { return p.release() }

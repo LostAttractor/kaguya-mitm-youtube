@@ -10,8 +10,7 @@ import (
 	"testing"
 
 	"github.com/daeuniverse/dae/api"
-	"github.com/daeuniverse/dae/client/cli"
-	"github.com/daeuniverse/dae/component/plugin"
+	"github.com/daeuniverse/dae/client/plugincli"
 	"github.com/daeuniverse/dae/pkg/clitable"
 	"github.com/jedib0t/go-pretty/v6/text"
 	"github.com/spf13/cobra"
@@ -49,9 +48,12 @@ func TestYouTubeStatusCommand(t *testing.T) {
 	}
 	fetch := func(context.Context) (api.PluginStatus, error) { return snapshot, nil }
 
-	cmds := Commands(plugin.CommandServices{Status: fetch})
+	cmds := Commands(plugincli.Services{Status: fetch})
 	if len(cmds) != 1 || cmds[0].Name() != "status" {
 		t.Fatalf("unexpected commands: %v", cmds)
+	}
+	if cmds[0].Flags().Lookup("verbose") != nil || cmds[0].Flags().ShorthandLookup("v") != nil {
+		t.Fatal("youtube status should not register -v/--verbose")
 	}
 
 	// Plain rendering with --color never.
@@ -80,7 +82,7 @@ func TestYouTubeStatusCommand(t *testing.T) {
 
 	// Semantic coloring with --color always.
 	out.Reset()
-	colorCmd := Commands(plugin.CommandServices{Status: fetch})[0]
+	colorCmd := Commands(plugincli.Services{Status: fetch})[0]
 	colorCmd.SetOut(&out)
 	colorCmd.SetErr(&out)
 	colorCmd.SetArgs([]string{"--color", "always"})
@@ -93,7 +95,7 @@ func TestYouTubeStatusCommand(t *testing.T) {
 
 	// --json emits newline-terminated PluginStatus preserving full details.
 	out.Reset()
-	jsonCmd := Commands(plugin.CommandServices{Status: fetch})[0]
+	jsonCmd := Commands(plugincli.Services{Status: fetch})[0]
 	jsonCmd.SetOut(&out)
 	jsonCmd.SetErr(&out)
 	jsonCmd.SetArgs([]string{"--json"})
@@ -120,16 +122,34 @@ func TestYouTubeStatusCommand(t *testing.T) {
 
 func TestYouTubeStatusEdgeCasesAndInstanceInheritance(t *testing.T) {
 	// Empty operations, disabled (including null details), missing/null details, and narrow width + ANSI sanitization.
-	empty, err := renderYouTubeStatus([]api.PluginInstanceStatus{
-		{ID: "yt\x1b[31m\n1", Type: "youtube", Enabled: true, Details: []byte(`{"operations":[{"operation":"play\u001b[31mer\u001b[0m","unit":"req\nuest","outcomes":[{"outcome":"rew\u001b[31mritten\u001b[0m","count":1}]}]}`)},
-		{ID: "yt-empty", Type: "youtube", Enabled: true, Details: []byte(`{"operations":[]}`)},
-		{ID: "yt-off", Type: "youtube", Enabled: false, State: "disabled", Details: []byte(` null `)},
+	empty, err := renderYouTubeStatus([]plugincli.DecodedInstance[diagnosticReport]{
+		{
+			Status:     api.PluginInstanceStatus{ID: "yt\x1b[31m\n1", Type: "youtube", Enabled: true},
+			HasDetails: true,
+			Report: diagnosticReport{Operations: []operationReport{{
+				Operation: "play\u001b[31mer\u001b[0m",
+				Unit:      "req\nuest",
+				Outcomes:  []outcomeReport{{Outcome: "rew\u001b[31mritten\u001b[0m", Count: 1}},
+			}}},
+		},
+		{
+			Status:     api.PluginInstanceStatus{ID: "yt-empty", Enabled: true},
+			HasDetails: true,
+			Report:     diagnosticReport{Operations: []operationReport{{Operation: "player"}}},
+		},
+		{Status: api.PluginInstanceStatus{ID: "unrelated", Type: "surge", Enabled: true}},
+		{Status: api.PluginInstanceStatus{ID: "yt-off", Type: "youtube", Enabled: false, State: "disabled"}, HasDetails: false},
 	}, clitable.PlainTheme(60))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(empty, "\x1b") || !strings.Contains(empty, "player") || !strings.Contains(empty, "rewritten") || !strings.Contains(empty, "No recorded operations yet.") || !strings.Contains(empty, "disabled") {
-		t.Fatalf("unexpected edge-case render:\n%s", empty)
+	if strings.Contains(empty, "\x1b") {
+		t.Fatalf("unexpected escape sequence in render:\n%s", empty)
+	}
+	for _, want := range []string{"player", "rewritten", "YouTube (yt-empty)", "No recorded operations yet.", "disabled"} {
+		if !strings.Contains(empty, want) {
+			t.Fatalf("missing %q in render:\n%s", want, empty)
+		}
 	}
 	for line := range strings.SplitSeq(empty, "\n") {
 		if w := text.StringWidthWithoutEscSequences(line); w > 60 {
@@ -138,12 +158,18 @@ func TestYouTubeStatusEdgeCasesAndInstanceInheritance(t *testing.T) {
 	}
 
 	for _, raw := range [][]byte{nil, []byte("   "), []byte("null")} {
-		if _, err := renderYouTubeStatus([]api.PluginInstanceStatus{{ID: "private", Type: "youtube", Enabled: true, Details: raw}}, clitable.PlainTheme(0)); err == nil || !strings.Contains(err.Error(), "administrator access") {
-			t.Fatalf("details=%q expected administrator access hint, got %v", string(raw), err)
+		cmd := newStatusCommand(func(context.Context) (api.PluginStatus, error) {
+			return api.PluginStatus{Plugins: []api.PluginInstanceStatus{{ID: "private\nid\x1b[31m", Type: "youtube", Enabled: true, Details: raw}}}, nil
+		})
+		cmd.SetOut(&bytes.Buffer{})
+		cmd.SetErr(&bytes.Buffer{})
+		cmd.SetArgs([]string{"--color", "never"})
+		if err := cmd.ExecuteContext(t.Context()); err == nil || !strings.Contains(err.Error(), "plugins.private id:") || !strings.Contains(err.Error(), "administrator access") {
+			t.Fatalf("details=%q expected administrator access hint with sanitized instance ID, got %v", string(raw), err)
 		}
 	}
 
-	// Mounted under `plugins --instance` via NewMITMPluginCommandWithInstance (no flag shadowing).
+	// Mounted under `plugins --instance` via NewPluginGroup (no flag shadowing).
 	root := &cobra.Command{Use: "plugins"}
 	var instance string
 	root.PersistentFlags().StringVar(&instance, "instance", "", "Query only this plugin instance")
@@ -153,9 +179,7 @@ func TestYouTubeStatusEdgeCasesAndInstanceInheritance(t *testing.T) {
 			{ID: "yt-b", Type: "youtube", Enabled: true, Details: []byte(`{"operations":[]}`)},
 		}}, nil
 	}
-	group, custom := cli.NewMITMPluginCommandWithInstance("youtube", fetch, &instance, func(scoped cli.MITMSource) []*cobra.Command {
-		return Commands(plugin.CommandServices{Status: scoped})
-	})
+	group, custom := plugincli.NewPluginGroup("youtube", plugincli.Services{Status: fetch}, &instance, Commands, nil)
 	if !custom {
 		t.Fatal("expected youtube to register custom status command")
 	}
@@ -169,5 +193,16 @@ func TestYouTubeStatusEdgeCasesAndInstanceInheritance(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "── YouTube (yt-b)") || strings.Contains(out.String(), "yt-a") {
 		t.Fatalf("--instance scoping failed:\n%s", out.String())
+	}
+
+	// Offline construction with nil Status returns a clean error without panicking.
+	offlineCmds := Commands(plugincli.Services{})
+	if len(offlineCmds) != 1 {
+		t.Fatalf("expected offline status command, got %v", offlineCmds)
+	}
+	offlineCmds[0].SetOut(&bytes.Buffer{})
+	offlineCmds[0].SetErr(&bytes.Buffer{})
+	if err := offlineCmds[0].ExecuteContext(t.Context()); err == nil || !strings.Contains(err.Error(), "unavailable") {
+		t.Fatalf("offline youtube status err = %v, want unavailable error", err)
 	}
 }

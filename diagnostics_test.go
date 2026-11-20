@@ -114,11 +114,11 @@ func assertOutcomes(t *testing.T, stats *diagnostics, op operation, want map[out
 
 func diagnosticPlugin(t *testing.T, registry prometheus.Registerer) *youtube {
 	t.Helper()
-	factory, err := Configure(plugin.Spec{ID: "youtube", Type: "youtube", Config: &config_parser.Section{Name: "youtube"}})
+	configured, err := Configure(plugin.Spec{ID: "youtube", Type: "youtube", Config: &config_parser.Section{Name: "youtube"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	instance, err := factory(t.Context(), plugin.Services{BodyMemory: membuffer.NewBudget(maxWork), Metrics: registry})
+	instance, err := configured.Build(t.Context(), plugin.RuntimeServices{BodyMemory: membuffer.NewBudget(maxWork), Metrics: registry})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,11 +216,11 @@ func TestDiagnosticRegistrationFailure(t *testing.T) {
 	registry := prometheus.NewRegistry()
 	registry.MustRegister(prometheus.NewGauge(prometheus.GaugeOpts{Name: "youtube_processing_total", Help: "Conflicting descriptor for the fixture."}))
 	states := new(diagnosticStates)
-	factory, err := Configure(plugin.Spec{Config: &config_parser.Section{Name: "youtube"}})
+	configured, err := Configure(plugin.Spec{Config: &config_parser.Section{Name: "youtube"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := factory(t.Context(), plugin.Services{BodyMemory: membuffer.NewBudget(maxWork), Metrics: registry, SharedStates: states})
+	p, err := configured.Build(t.Context(), plugin.RuntimeServices{BodyMemory: membuffer.NewBudget(maxWork), Metrics: registry, SharedStates: states})
 	if err == nil || p != nil || states.releases != 1 {
 		t.Fatal("registration failure retained a key-state lease", err, states.releases)
 	}
