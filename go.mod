@@ -1,4 +1,4 @@
-module example.com/kaguya-mitm-youtube
+module github.com/LostAttractor/kaguya-mitm-youtube
 
 go 1.27.2
 

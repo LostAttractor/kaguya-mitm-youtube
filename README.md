@@ -6,7 +6,7 @@ This plugin relies on known protocol structures rather than universal client com
 
 ## Integration
 
-Requires a `kaguya` workspace with Go 1.27.2 or later providing the controlled-message API (`Handler` returning `*plugin.Response`, `Request`/`Response.Body()`), `BodyMemory`, and `SharedStates`. The module path `example.com/kaguya-mitm-youtube` is for local workspace integration, not a published module.
+Requires a `kaguya` workspace with Go 1.27.2 or later providing the controlled-message API (`Handler` returning `*plugin.Response`, `Request`/`Response.Body()`), `BodyMemory`, and `SharedStates`. Clone this repository alongside `kaguya` and link it via `go.work` and `plugins.cfg`.
 
 Place this repository next to `kaguya`:
 
@@ -28,7 +28,7 @@ parent/
 2. Add an entry to `kaguya/plugins.cfg` (preserving other plugins):
 
    ```text
-   youtube:example.com/kaguya-mitm-youtube
+   youtube:github.com/LostAttractor/kaguya-mitm-youtube
    ```
 
 3. Run `make plugins` in `kaguya` to regenerate the plugin registry, then build `kaguya` as usual. Do not edit the generated registration file by hand.

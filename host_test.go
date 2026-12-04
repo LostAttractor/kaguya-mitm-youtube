@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	youtube "example.com/kaguya-mitm-youtube"
+	youtube "github.com/LostAttractor/kaguya-mitm-youtube"
 	mitmca "github.com/LostAttractor/kaguya/component/ca"
 	"github.com/LostAttractor/kaguya/component/mitm"
 	"github.com/LostAttractor/kaguya/component/plugin"
