@@ -2,14 +2,14 @@
 
 ## Environment
 
-Use the adjacent `dae` repository's direnv/Nix environment and `go.work`. Do not run `go mod tidy` or `go work sync` across the whole workspace. Host tests use `dae`'s public plugin API, and local HTTP/3 tests use `dae`'s QUIC implementation mapped to `third_party/quic-go` (no network connections to YouTube).
+Use the adjacent `kaguya` repository's direnv/Nix environment and `go.work`. Do not run `go mod tidy` or `go work sync` across the whole workspace. Host tests use `kaguya`'s public plugin API, and local HTTP/3 tests use `kaguya`'s QUIC implementation mapped to `third_party/quic-go` (no network connections to YouTube).
 
-Run all commands below from the `dae` directory:
+Run all commands below from the `kaguya` directory:
 
 ```sh
-direnv exec . make -C ../dae-mitm-youtube check
-direnv exec . make -C ../dae-mitm-youtube fuzz FUZZTIME=30s
-direnv exec . make -C ../dae-mitm-youtube bench
+direnv exec . make -C ../kaguya-mitm-youtube check
+direnv exec . make -C ../kaguya-mitm-youtube fuzz FUZZTIME=30s
+direnv exec . make -C ../kaguya-mitm-youtube bench
 
 direnv exec . go test -race ./component/plugin/... ./component/pluginhost/... ./component/mitm ./pkg/membuffer/...
 direnv exec . make check-boundaries
@@ -18,7 +18,7 @@ direnv exec . make check-boundaries
 Environment tips and fixture rules:
 
 - **Offline runs**: When dependencies are cached, prefix `make` or `go` with `env GOPROXY=off GOSUMDB=off` to prevent downloads.
-- **Custom workspace path**: The `Makefile` defaults to `../dae/go.work`; override it via `GOWORK`.
+- **Custom workspace path**: The `Makefile` defaults to `../kaguya/go.work`; override it via `GOWORK`.
 - **Synthetic fixtures only**: All fixtures are self-written with local-only fixed test keys. Never commit real client requests, production keys, credentials, or third-party test blobs.
 
 ## Checks
@@ -47,16 +47,16 @@ Environment tips and fixture rules:
 
 ### Testing plugin combinations
 
-When testing alternate plugin sets, build a temporary config from `dae`'s `plugins.cfg.example`, preserve your current workspace config, and regenerate the registry for your normal selection afterward. Pure Go plugin changes do not require rebuilding eBPF or Web assets for tests. Node combinations should keep the `surge_nodejs` build tag and set `CGO_ENABLED=0`.
+When testing alternate plugin sets, build a temporary config from `kaguya`'s `plugins.cfg.example`, preserve your current workspace config, and regenerate the registry for your normal selection afterward. Pure Go plugin changes do not require rebuilding eBPF or Web assets for tests. Node combinations should keep the `surge_nodejs` build tag and set `CGO_ENABLED=0`.
 
 ## Performance measurement
 
 ### Local microbenchmarks
 
-Run from the `dae` directory, repeat runs, and avoid concurrent fuzzing or other heavy workloads:
+Run from the `kaguya` directory, repeat runs, and avoid concurrent fuzzing or other heavy workloads:
 
 ```sh
-direnv exec . go test ../dae-mitm-youtube -run '^$' -bench . -benchmem -count=3
+direnv exec . go test ../kaguya-mitm-youtube -run '^$' -bench . -benchmem -count=3
 ```
 
 - **Paths to compare**: Unmatched paths, `ad_break` JSON (rewritten vs. unchanged), Player, encrypted control parts, UMP media passthrough, and a media-copy baseline without the plugin.
@@ -70,12 +70,12 @@ direnv exec . go test ../dae-mitm-youtube -run '^$' -bench . -benchmem -count=3
 
 ### Local stage-latency simulation
 
-Run from the `dae` directory with no concurrent race tests, fuzzing, or heavy load. The three commands cover (1) deterministic causal checks and real host loopback measurements, (2) concurrency regressions for connections, observers, and cancellation, and (3) large-control-part size scaling:
+Run from the `kaguya` directory with no concurrent race tests, fuzzing, or heavy load. The three commands cover (1) deterministic causal checks and real host loopback measurements, (2) concurrency regressions for connections, observers, and cancellation, and (3) large-control-part size scaling:
 
 ```sh
-direnv exec . env GOPROXY=off GOSUMDB=off go test ../dae-mitm-youtube -run '^TestLatency' -count=1 -v
-direnv exec . env GOPROXY=off GOSUMDB=off go test -race ../dae-mitm-youtube -run 'Test(HTTPInit|HTTPConfigObserved|HTTPColdUMP|HTTPProtocolStages|UMPFirstMedia|LatencyUMP|LatencyHostSlowUpload|LatencyHostMediaBeforeTail|LatencyHostCancellation)' -count=20
-direnv exec . env GOPROXY=off GOSUMDB=off go test ../dae-mitm-youtube -run '^$' -bench '^BenchmarkOnesieSize$' -benchmem -count=3
+direnv exec . env GOPROXY=off GOSUMDB=off go test ../kaguya-mitm-youtube -run '^TestLatency' -count=1 -v
+direnv exec . env GOPROXY=off GOSUMDB=off go test -race ../kaguya-mitm-youtube -run 'Test(HTTPInit|HTTPConfigObserved|HTTPColdUMP|HTTPProtocolStages|UMPFirstMedia|LatencyUMP|LatencyHostSlowUpload|LatencyHostMediaBeforeTail|LatencyHostCancellation)' -count=20
+direnv exec . env GOPROXY=off GOSUMDB=off go test ../kaguya-mitm-youtube -run '^$' -bench '^BenchmarkOnesieSize$' -benchmem -count=3
 ```
 
 Do not use `-race` output for speed comparisons. Fixture generation and validation always run outside the timed region.
@@ -90,9 +90,9 @@ Do not use `-race` output for speed comparisons. Fixture generation and validati
 ### Large controls, concurrent streams, and sustained media
 
 ```sh
-direnv exec . env GOPROXY=off GOSUMDB=off go test ../dae-mitm-youtube -run '^TestLatency(LargeControl|ConcurrentStreams|SustainedMedia)$' -count=1
-direnv exec . env GOPROXY=off GOSUMDB=off go test -race ../dae-mitm-youtube -run '^TestLatency(ConcurrentStreams|HostCancellation)$' -count=20
-direnv exec . env GOPROXY=off GOSUMDB=off go test ../dae-mitm-youtube -run '^$' -bench '^BenchmarkLatency(Controls|Compressible|Media)$' -benchmem -benchtime=500ms -count=5
+direnv exec . env GOPROXY=off GOSUMDB=off go test ../kaguya-mitm-youtube -run '^TestLatency(LargeControl|ConcurrentStreams|SustainedMedia)$' -count=1
+direnv exec . env GOPROXY=off GOSUMDB=off go test -race ../kaguya-mitm-youtube -run '^TestLatency(ConcurrentStreams|HostCancellation)$' -count=20
+direnv exec . env GOPROXY=off GOSUMDB=off go test ../kaguya-mitm-youtube -run '^$' -bench '^BenchmarkLatency(Controls|Compressible|Media)$' -benchmem -benchtime=500ms -count=5
 ```
 
 - **Control sweeps (`Controls`, `Compressible`)**: Compares direct, host-only, cold-key, and warm-key paths using identical inputs per `ads` value (compare the unchanged path against its own `ads=false` baseline, not an ad-bearing payload of a different size). Size names reflect unknown-field padding; `plain-B` and `wire-B` report actual plaintext and framed control lengths. The main sweep uses fixed-seed, nearly incompressible padding; a separate 512 KiB compressible case bounds that fixture choice without claiming either represents production traffic.

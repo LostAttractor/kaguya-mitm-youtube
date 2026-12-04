@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2025-2026, ChaosAttractor <root@lostattractor.net>
 
 package youtube
 
@@ -17,8 +18,8 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/LostAttractor/kaguya/pkg/membuffer"
 	"github.com/andybalholm/brotli"
-	"github.com/daeuniverse/dae/pkg/membuffer"
 )
 
 var testKey = keyMaterial{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32}

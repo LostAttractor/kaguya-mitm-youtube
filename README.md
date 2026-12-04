@@ -1,37 +1,37 @@
-# dae-mitm-youtube
+# kaguya-mitm-youtube
 
-A native Go MITM playback ad-filtering plugin for `dae`. It selectively rewrites recognized Player/Watch control messages and JSON `ad_break` throttling signals, and locally authenticates, decrypts, and repackages Onesie control parts. It never executes JavaScript, calls remote Workers, or blocks `initplayback` to force client fallback.
+A native Go MITM playback ad-filtering plugin for `kaguya`. It selectively rewrites recognized Player/Watch control messages and JSON `ad_break` throttling signals, and locally authenticates, decrypts, and repackages Onesie control parts. It never executes JavaScript, calls remote Workers, or blocks `initplayback` to force client fallback.
 
 This plugin relies on known protocol structures rather than universal client compatibility. When keys have not yet been observed or a payload does not match an expected format, it fails open and replays the original response so playback keeps working.
 
 ## Integration
 
-Requires a `dae` workspace with Go 1.27.2 or later providing the controlled-message API (`Handler` returning `*plugin.Response`, `Request`/`Response.Body()`), `BodyMemory`, and `SharedStates`. The module path `example.com/dae-mitm-youtube` is for local workspace integration, not a published module.
+Requires a `kaguya` workspace with Go 1.27.2 or later providing the controlled-message API (`Handler` returning `*plugin.Response`, `Request`/`Response.Body()`), `BodyMemory`, and `SharedStates`. The module path `example.com/kaguya-mitm-youtube` is for local workspace integration, not a published module.
 
-Place this repository next to `dae`:
+Place this repository next to `kaguya`:
 
 ```text
 parent/
-├── dae/
+├── kaguya/
 │   ├── go.work
 │   └── plugins.cfg
-└── dae-mitm-youtube/
+└── kaguya-mitm-youtube/
     └── go.mod
 ```
 
-1. Add this module to `dae`'s workspace (preserving existing modules and replacements):
+1. Add this module to `kaguya`'s workspace (preserving existing modules and replacements):
 
    ```sh
-   go work use ../dae-mitm-youtube
+   go work use ../kaguya-mitm-youtube
    ```
 
-2. Add an entry to `dae/plugins.cfg` (preserving other plugins):
+2. Add an entry to `kaguya/plugins.cfg` (preserving other plugins):
 
    ```text
-   youtube:example.com/dae-mitm-youtube
+   youtube:example.com/kaguya-mitm-youtube
    ```
 
-3. Run `make plugins` in `dae` to regenerate the plugin registry, then build `dae` as usual. Do not edit the generated registration file by hand.
+3. Run `make plugins` in `kaguya` to regenerate the plugin registry, then build `kaguya` as usual. Do not edit the generated registration file by hand.
 
 4. Merge the following block into your runtime config (do not replace the rest of your config):
 
@@ -50,7 +50,7 @@ parent/
 - **MITM prerequisites**: Keep your existing CA, client admission, and routing rules. Target devices must trust the MITM CA and be admitted for MITM.
 - **No extra plugin options**: Unknown settings are rejected. Setting `youtube: false` disables the instance; omitting it creates no instance.
 - **One rewriter per client**: Do not run this plugin alongside Surge YouTube scripts for the same clients, or responses will be processed twice.
-- **Check live status**: Run `dae plugins status --instance youtube --verbose`. Build inclusion, an enabled instance (`http_active`), actual device interception, and a committed rewrite are separate states.
+- **Check live status**: Run `kaguya plugins status --instance youtube --verbose`. Build inclusion, an enabled instance (`http_active`), actual device interception, and a committed rewrite are separate states.
 
 ## Supported scope
 
@@ -149,7 +149,7 @@ Key accounting details:
 
 ### Connection-level MITM cost
 
-**Domain scope is connection-level, not URL-level.** Matching `*.googlevideo.com:443` for `initplayback` routes other media paths on that host through userspace MITM even though their bodies are not rewritten. The plugin preserves original routing, uses host H2/H3 support, and does not globally block QUIC. Use `dae`'s client admission rules to limit this cost to devices that need it.
+**Domain scope is connection-level, not URL-level.** Matching `*.googlevideo.com:443` for `initplayback` routes other media paths on that host through userspace MITM even though their bodies are not rewritten. The plugin preserves original routing, uses host H2/H3 support, and does not globally block QUIC. Use `kaguya`'s client admission rules to limit this cost to devices that need it.
 
 ## Protocol observability
 
@@ -158,11 +158,11 @@ Key accounting details:
 YouTube processing counters appear in the standard host status API under `details.operations`, with no extra command or toggle:
 
 ```sh
-dae plugins status --instance youtube --verbose
-dae plugins status --instance youtube --json
+kaguya plugins status --instance youtube --verbose
+kaguya plugins status --instance youtube --json
 ```
 
-Each row reports an `operation`, a `unit`, and nonzero `outcomes` (`outcome` and `count`). The Prometheus counter `dae_plugin_youtube_processing_total` exposes the same values with `operation`, `unit`, and `outcome` labels alongside the host's `plugin_type` and `plugin_instance` labels.
+Each row reports an `operation`, a `unit`, and nonzero `outcomes` (`outcome` and `count`). The Prometheus counter `kaguya_plugin_youtube_processing_total` exposes the same values with `operation`, `unit`, and `outcome` labels alongside the host's `plugin_type` and `plugin_instance` labels.
 
 Reading reports or metrics never reads bodies or mutates key-cache/refresh state. Zero rows are omitted, so an empty report simply means no decisions were recorded in the current instance.
 
@@ -204,7 +204,7 @@ Quick troubleshooting:
 
 ### Stage timing
 
-The plugin reuses host `Services.Metrics` and `Services.Logger` with no extra flags. `dae_plugin_protocol_stage_duration_seconds` exposes host-injected `plugin_type`/`plugin_instance` labels and three fixed `stage` values:
+The plugin reuses host `Services.Metrics` and `Services.Logger` with no extra flags. `kaguya_plugin_protocol_stage_duration_seconds` exposes host-injected `plugin_type`/`plugin_instance` labels and three fixed `stage` values:
 
 | Stage | What it measures |
 | --- | --- |

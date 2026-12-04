@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2025-2026, ChaosAttractor <root@lostattractor.net>
 
 package youtube
 
@@ -6,16 +7,16 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/daeuniverse/dae/api"
-	"github.com/daeuniverse/dae/client/plugincli"
-	"github.com/daeuniverse/dae/pkg/clitable"
-	"github.com/daeuniverse/dae/pkg/terminaltext"
+	"github.com/LostAttractor/kaguya/api"
+	"github.com/LostAttractor/kaguya/client/plugincli"
+	"github.com/LostAttractor/kaguya/pkg/clitable"
+	"github.com/LostAttractor/kaguya/pkg/terminaltext"
 	"github.com/jedib0t/go-pretty/v6/table"
 	"github.com/jedib0t/go-pretty/v6/text"
 	"github.com/spf13/cobra"
 )
 
-// Commands provides the youtube status subcommand for `dae plugins youtube`.
+// Commands provides the youtube status subcommand for `kaguya plugins youtube`.
 func Commands(services plugincli.Services) []*cobra.Command {
 	return []*cobra.Command{newStatusCommand(services.Status)}
 }
@@ -30,9 +31,9 @@ func newStatusCommand(fetch plugincli.StatusSource) *cobra.Command {
 		return err
 	})
 	command.Short = "Show YouTube MITM processing outcomes."
-	command.Example = `  dae plugins youtube status
-  dae plugins youtube status --json
-  dae plugins --instance youtube youtube status`
+	command.Example = `  kaguya plugins youtube status
+  kaguya plugins youtube status --json
+  kaguya plugins --instance youtube youtube status`
 	return command
 }
 
