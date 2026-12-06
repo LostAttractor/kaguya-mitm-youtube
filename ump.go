@@ -11,7 +11,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/LostAttractor/kaguya/component/plugin"
 	"github.com/LostAttractor/kaguya/pkg/membuffer"
+	"github.com/sirupsen/logrus"
 )
 
 func umpIntSize(first byte) int {
@@ -124,7 +126,9 @@ type umpBody struct {
 	terminal    error
 	done        bool
 	observation *protocolObservation
+	logger      *logrus.Entry
 	stats       *diagnostics
+	trace       *plugin.TraceRecorder
 	media       bool
 	firstMedia  bool
 }
@@ -190,7 +194,8 @@ func (b *umpBody) Read(p []byte) (int, error) {
 			n, err := b.reader.Read(dst)
 			if n > 0 && b.media && !b.passthrough && !b.firstMedia {
 				b.firstMedia = true
-				b.observation.event("ump_first_media_payload")
+				b.observation.eventWith(b.logger, "ump_first_media_payload")
+				b.trace.Event("ump_first_media_payload")
 			}
 			if !b.passthrough {
 				b.remaining -= uint32(n)
@@ -228,6 +233,14 @@ func (b *umpBody) next() {
 			result = canceled
 		}
 		b.stats.record(opUMP, result)
+		switch result {
+		case rewritten:
+			b.trace.Event("ump_rewritten")
+		case notModified:
+			b.trace.Event("ump_not_modified")
+		default:
+			b.trace.Event("ump_control", plugin.TraceAttr{Key: "outcome", Value: outcomeNames[result]})
+		}
 	}()
 	if size > maxHeader {
 		result = sizeLimit
@@ -238,7 +251,7 @@ func (b *umpBody) next() {
 	buffered := false
 	defer func() {
 		if !buffered {
-			b.observation.stage("ump_control_buffer", started)
+			b.observation.stageWith(b.logger, "ump_control_buffer", started)
 		}
 	}()
 	w := &workspace{ctx: b.ctx, budget: b.budget}
@@ -301,10 +314,10 @@ func (b *umpBody) next() {
 		b.terminal = truncated(err)
 		return
 	}
-	b.observation.stage("ump_control_buffer", started)
+	b.observation.stageWith(b.logger, "ump_control_buffer", started)
 	buffered = true
-	b.observation.event("ump_control_complete")
-	defer b.observation.stage("ump_control_transform", time.Now())
+	b.observation.eventWith(b.logger, "ump_control_complete")
+	defer b.observation.stageWith(b.logger, "ump_control_transform", time.Now())
 	newHeader, newData, changed, err := rewriteOnesie(header, data, b.key, w)
 	if err != nil {
 		result = errorOutcome(err, invalidData)

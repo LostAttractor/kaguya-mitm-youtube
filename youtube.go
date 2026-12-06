@@ -4,9 +4,9 @@
 package youtube
 
 import (
+	"cmp"
 	"context"
 	"errors"
-	"io"
 	"time"
 
 	"github.com/LostAttractor/kaguya/component/plugin"
@@ -28,12 +28,16 @@ type youtube struct {
 	stats       diagnostics
 }
 
+type statusReport struct {
+	CachedKeys int `json:"cached_keys"`
+}
+
 type protocolObservation struct {
 	stages *prometheus.HistogramVec
 	logger *logrus.Entry
 }
 
-func (o *protocolObservation) stage(name string, started time.Time) {
+func (o *protocolObservation) stageWith(logger *logrus.Entry, name string, started time.Time) {
 	if o == nil {
 		return
 	}
@@ -41,14 +45,17 @@ func (o *protocolObservation) stage(name string, started time.Time) {
 	if o.stages != nil {
 		o.stages.WithLabelValues(name).Observe(elapsed.Seconds())
 	}
-	if o.logger != nil && o.logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
-		o.logger.WithFields(logrus.Fields{"stage": name, "duration": elapsed}).Debug("YouTube protocol stage complete")
+	if logger = cmp.Or(logger, o.logger); logger != nil && logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+		logger.WithFields(logrus.Fields{"stage": name, "duration": elapsed}).Debug("YouTube protocol stage complete")
 	}
 }
 
-func (o *protocolObservation) event(name string) {
-	if o != nil && o.logger != nil && o.logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
-		o.logger.WithField("event", name).Debug("YouTube protocol event")
+func (o *protocolObservation) eventWith(logger *logrus.Entry, name string) {
+	if o == nil {
+		return
+	}
+	if logger = cmp.Or(logger, o.logger); logger != nil && logger.Logger.IsLevelEnabled(logrus.DebugLevel) {
+		logger.WithField("event", name).Debug("YouTube protocol event")
 	}
 }
 
@@ -56,9 +63,9 @@ func Configure(spec plugin.Spec) (plugin.Configured, error) {
 	if err := plugin.DecodeEmptySettings(spec.Config); err != nil {
 		return plugin.Configured{}, err
 	}
-	return plugin.Configured{
+	return plugin.Static(plugin.StaticOptions{
 		Plan: plan(),
-		Build: func(ctx context.Context, services plugin.RuntimeServices) (plugin.Plugin, error) {
+		Build: func(ctx context.Context, services plugin.RuntimeServices) (*plugin.Instance, error) {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -71,21 +78,28 @@ func Configure(spec plugin.Spec) (plugin.Configured, error) {
 			if err != nil {
 				return nil, err
 			}
-			p := &youtube{budget: services.BodyMemory, keys: keys, release: release}
-			p.observation.logger = services.Logger
-			if services.Metrics != nil {
-				p.observation.stages = prometheus.NewHistogramVec(prometheus.HistogramOpts{
-					Name: "protocol_stage_duration_seconds",
-					Help: "YouTube protocol stage wall-clock duration, excluding host snapshot and transport time.",
-				}, []string{"stage"})
-				if err := services.Metrics.Register(p); err != nil {
-					_ = p.Close()
-					return nil, err
-				}
+			outcomes := cmp.Or(services.Outcomes, plugin.NewOutcomeRecorder())
+			stages := prometheus.NewHistogramVec(prometheus.HistogramOpts{
+				Name: "protocol_stage_duration_seconds",
+				Help: "YouTube protocol stage wall-clock duration, excluding host snapshot and transport time.",
+			}, []string{"stage"})
+			p := &youtube{
+				budget:      services.BodyMemory,
+				keys:        keys,
+				release:     release,
+				observation: protocolObservation{stages: stages, logger: services.Logger},
+				stats:       diagnostics{outcomes: outcomes},
 			}
-			return p, nil
+			return &plugin.Instance{
+				HTTP:    p.handle,
+				Report:  func() any { return statusReport{CachedKeys: p.keys.cachedKeys()} },
+				Health:  func() plugin.HealthStatus { return plugin.Healthy() },
+				Metrics: stages,
+				Close:   p.Close,
+				State:   p,
+			}, nil
 		},
-	}, nil
+	}), nil
 }
 
 func plan() plugin.Plan {
@@ -96,9 +110,9 @@ func plan() plugin.Plan {
 	return plugin.Plan{HTTP: []plugin.HTTPScope{{Scope: scope, PreserveRoute: true}}}
 }
 
-func (p *youtube) Close() error { return p.release() }
-
-var _ plugin.HTTPPlugin = (*youtube)(nil)
-var _ plugin.Reporter = (*youtube)(nil)
-var _ prometheus.Collector = (*youtube)(nil)
-var _ io.Closer = (*youtube)(nil)
+func (p *youtube) Close() error {
+	if p.release == nil {
+		return nil
+	}
+	return p.release()
+}

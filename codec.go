@@ -4,17 +4,12 @@
 package youtube
 
 import (
-	"bytes"
-	"compress/flate"
-	"compress/gzip"
-	"compress/zlib"
 	"errors"
 	"io"
 	"strings"
 
-	"github.com/LostAttractor/kaguya/common/fileio"
+	"github.com/LostAttractor/kaguya/component/plugin/codec"
 	"github.com/LostAttractor/kaguya/pkg/membuffer"
-	"github.com/andybalholm/brotli"
 )
 
 var errUnsupportedEncoding = errors.New("unsupported youtube encoding")
@@ -75,6 +70,36 @@ func contentEncoding(values ...string) (string, bool) {
 	}
 }
 
+func runCodec(w *workspace, reserve int64, limits codec.Limits, run func(*codec.Codec) (*membuffer.View, error)) ([]byte, error) {
+	if err := w.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if reserve > maxWork-w.used {
+		return nil, membuffer.ErrTooLarge
+	}
+	if err := w.reserve(0); err != nil {
+		return nil, err
+	}
+	slot := w.memory
+	if limits.Wire <= 0 || limits.Decoded <= 0 {
+		return nil, membuffer.ErrTooLarge
+	}
+	c, err := codec.New(w.ctx, w.budget, limits)
+	if err != nil {
+		return nil, err
+	}
+	view, err := run(c)
+	if err != nil {
+		if errors.Is(err, codec.ErrUnsupported) {
+			return nil, errUnsupportedEncoding
+		}
+		return nil, err
+	}
+	slot.view = view
+	w.used += int64(cap(view.Bytes()))
+	return view.Bytes(), nil
+}
+
 func decodeContent(data []byte, encoding string, w *workspace) ([]byte, error) {
 	encoding, supported := contentEncoding(encoding)
 	if !supported {
@@ -83,98 +108,48 @@ func decodeContent(data []byte, encoding string, w *workspace) ([]byte, error) {
 	if encoding == "identity" {
 		return data, nil
 	}
-	var reserve int64 = 1 << 20
+	reserve := int64(1 << 20)
 	if encoding == "br" {
 		var err error
-		reserve, err = brotliWorkspace(data)
-		if err != nil {
+		if reserve, err = brotliWorkspace(data); err != nil {
 			return nil, err
 		}
 	}
-	release, err := w.scratch(reserve)
-	if err != nil {
-		return nil, err
-	}
-	defer release()
-	source := fileio.NewContextReader(w.ctx, bytes.NewReader(data))
-	var reader io.Reader
-	var closer io.Closer
-	switch encoding {
-	case "gzip":
-		r, e := gzip.NewReader(source)
-		if e != nil {
-			return nil, e
-		}
-		reader, closer = r, r
-	case "deflate":
-		r, e := zlib.NewReader(source)
-		if e != nil {
-			r = flate.NewReader(fileio.NewContextReader(w.ctx, bytes.NewReader(data)))
-		}
-		reader, closer = r, r
-	case "br":
-		reader = brotli.NewReader(source)
-	}
-	if closer != nil {
-		defer closer.Close()
-	}
-	return w.read(reader, maxBody)
+	limit := min(int64(maxBody), (maxWork-w.used-reserve)/2-1)
+	return runCodec(w, reserve, codec.Limits{Wire: maxBody, Decoded: limit}, func(c *codec.Codec) (*membuffer.View, error) {
+		return c.DecodeHTTPBytes(data, encoding)
+	})
 }
 
 func encodeContent(data []byte, algorithm uint64, w *workspace) ([]byte, error) {
-	if algorithm == 0 {
-		return data, nil
+	encoding, err := algorithmEncoding(algorithm)
+	if err != nil || encoding == "" {
+		return data, err
 	}
-	if algorithm != 1 && algorithm != 2 {
-		return nil, errUnsupportedEncoding
-	}
-	release, err := w.scratch(8 << 20)
-	if err != nil {
-		return nil, err
-	}
-	defer release()
-	if err := w.reserve(0); err != nil {
-		return nil, err
-	}
-	slot := w.memory
-	limit := min(int64(maxBody), (maxWork-w.used)/2)
-	if limit <= 0 {
-		return nil, membuffer.ErrTooLarge
-	}
-	out := membuffer.Buffer{Budget: w.budget, Limit: limit}
-	defer out.Close()
-	var writer io.WriteCloser
-	if algorithm == 1 {
-		writer, err = gzip.NewWriterLevel(&out, gzip.BestSpeed)
-	} else {
-		writer = brotli.NewWriterOptions(&out, brotli.WriterOptions{Quality: 1, LGWin: 16})
-	}
-	if err != nil {
-		return nil, err
-	}
-	_, err = io.Copy(writer, fileio.NewContextReader(w.ctx, bytes.NewReader(data)))
-	closeErr := writer.Close()
-	if err != nil {
-		return nil, err
-	}
-	if closeErr != nil {
-		return nil, closeErr
-	}
-	view := out.View()
-	slot.view = view
-	w.used += int64(cap(view.Bytes()))
-	return view.Bytes(), nil
+	const encodeWorkspace = 8 << 20
+	limit := min(int64(maxBody), (maxWork-w.used-encodeWorkspace)/2)
+	return runCodec(w, encodeWorkspace, codec.Limits{Wire: limit, Decoded: maxBody}, func(c *codec.Codec) (*membuffer.View, error) {
+		return c.EncodeHTTPBytes(data, encoding)
+	})
 }
 
 func decodeAlgorithm(data []byte, algorithm uint64, w *workspace) ([]byte, error) {
+	encoding, err := algorithmEncoding(algorithm)
+	if err != nil || encoding == "" {
+		return data, err
+	}
+	return decodeContent(data, encoding, w)
+}
+
+func algorithmEncoding(algorithm uint64) (string, error) {
 	switch algorithm {
 	case 0:
-		return data, nil
+		return "", nil
 	case 1:
-		return decodeContent(data, "gzip", w)
+		return "gzip", nil
 	case 2:
-		return decodeContent(data, "br", w)
+		return "br", nil
 	default:
-		return nil, errUnsupportedEncoding
+		return "", errUnsupportedEncoding
 	}
 }

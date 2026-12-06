@@ -6,9 +6,6 @@ package youtube
 import (
 	"crypto/sha256"
 	"errors"
-	"net"
-	"net/http"
-	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -28,8 +25,7 @@ const (
 )
 
 type clientID struct {
-	mac [6]byte
-	ip  netip.Addr
+	id  string
 	app uint8
 }
 type keyID struct {
@@ -66,27 +62,37 @@ func (s *keyState) Close() error {
 	return nil
 }
 
-func identify(flow plugin.Flow, r *http.Request) (clientID, bool) {
-	var c clientID
-	if flow.SourceMAC != [6]byte{} && flow.SourceMAC[0]&1 == 0 {
-		c.mac = flow.SourceMAC
-	} else {
-		c.ip = flow.Source.Addr().Unmap()
-		if !c.ip.IsValid() {
-			h, _, err := net.SplitHostPort(r.RemoteAddr)
-			if err != nil {
-				return c, false
-			}
-			c.ip, err = netip.ParseAddr(h)
-			if err != nil {
-				return c, false
-			}
-			c.ip = c.ip.Unmap()
-		}
+func (s *keyState) cachedKeys() int {
+	if s == nil {
+		return 0
 	}
-	ua := strings.ToLower(r.UserAgent())
-	if strings.Contains(ua, "youtubemusic") || strings.Contains(ua, "youtube.music") {
-		c.app = 1
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.keys == nil {
+		return 0
+	}
+	return s.keys.Snapshot().Entries
+}
+
+func identify(ex *plugin.HTTPExchange) (clientID, bool) {
+	if ex == nil {
+		return clientID{}, false
+	}
+	// Reject multicast MACs even if Flow.SourceMAC was populated synthetically.
+	if ex.Flow.SourceMAC != [6]byte{} && ex.Flow.SourceMAC[0]&1 != 0 {
+		ex = new(*ex)
+		ex.Flow.SourceMAC = [6]byte{}
+	}
+	id := ex.ClientID()
+	if id == "" {
+		return clientID{}, false
+	}
+	c := clientID{id: id}
+	if ex.Request != nil && ex.Request.Head != nil {
+		ua := strings.ToLower(ex.Request.Head.UserAgent())
+		if strings.Contains(ua, "youtubemusic") || strings.Contains(ua, "youtube.music") {
+			c.app = 1
+		}
 	}
 	return c, true
 }

@@ -5,6 +5,7 @@ package youtube
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"io"
@@ -30,18 +31,19 @@ func TestHTTPInitObservationKeySelection(t *testing.T) {
 			if mode == "budget" {
 				limit = 1
 			}
-			p := &youtube{budget: membuffer.NewBudget(limit), keys: newKeyState()}
+			p := newTestYouTube(membuffer.NewBudget(limit))
 			defer p.keys.Close()
 			r, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://rr1.googlevideo.com/initplayback", bytes.NewReader(input))
 			if mode == "encoded" {
 				r.Header.Set("Content-Encoding", "gzip")
 			}
-			client, _ := identify(testFlow, r)
+			req, forward := plugin.NewHostHTTPRequest(r, plugin.HTTPRequestOptions{Budget: p.budget})
+			ex := &plugin.HTTPExchange{Request: req, Flow: testFlow}
+			client, _ := identify(ex)
 			if mode != "cold" {
 				p.keys.observe(client, observedKey{sha256.Sum256(id), testKey, time.Hour}, time.Now())
 			}
-			req, forward := plugin.NewHostRequest(r, plugin.RequestOptions{Budget: p.budget})
-			next := func(e *plugin.Exchange) (*plugin.Response, error) {
+			next := func(_ context.Context, e *plugin.HTTPExchange) (*plugin.HTTPResponse, error) {
 				wire := forwardRequest(t, forward)
 				defer wire.Body.Close()
 				got := make([]byte, len(input))
@@ -50,7 +52,7 @@ func TestHTTPInitObservationKeySelection(t *testing.T) {
 				}
 				return e.NewResponse(testResponse(frame(21, []byte("media")), "application/vnd.yt-ump")), nil
 			}
-			out, err := p.Wrap(testFlow, next)(&plugin.Exchange{Request: req})
+			out, err := p.handle(t.Context(), ex, next)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -81,15 +83,15 @@ func TestHTTPInitEarlyResponseOrErrorKeepsUpload(t *testing.T) {
 					t.Fatal(err)
 				}
 				r.ContentLength = -1
-				p := &youtube{budget: membuffer.NewBudget(maxWork), keys: newKeyState()}
+				p := newTestYouTube(membuffer.NewBudget(maxWork))
 				defer p.keys.Close()
 				var wg sync.WaitGroup
 				var got []byte
 				var readErr error
 				readDone := make(chan struct{})
 				failure := errors.New("early upstream failure")
-				req, forward := plugin.NewHostRequest(r, plugin.RequestOptions{Budget: p.budget})
-				next := func(e *plugin.Exchange) (*plugin.Response, error) {
+				req, forward := plugin.NewHostHTTPRequest(r, plugin.HTTPRequestOptions{Budget: p.budget})
+				next := func(_ context.Context, e *plugin.HTTPExchange) (*plugin.HTTPResponse, error) {
 					wire := forwardRequest(t, forward)
 					wg.Go(func() {
 						defer close(readDone)
@@ -103,7 +105,7 @@ func TestHTTPInitEarlyResponseOrErrorKeepsUpload(t *testing.T) {
 					return e.NewResponse(testResponse([]byte("original"), "application/vnd.yt-ump")), nil
 				}
 				t.Cleanup(func() { source.close(); wg.Wait() })
-				out, err := p.Wrap(testFlow, next)(&plugin.Exchange{Request: req})
+				out, err := p.handle(t.Context(), &plugin.HTTPExchange{Request: req, Flow: testFlow}, next)
 				if fail {
 					if !errors.Is(err, failure) || out != nil {
 						t.Fatal("early error was not propagated", err)

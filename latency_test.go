@@ -5,6 +5,7 @@ package youtube
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"io"
@@ -67,6 +68,22 @@ func newLatencyPipe(t *testing.T, chunks ...[]byte) *latencyPipe {
 	return p
 }
 
+func waitLatency(ch <-chan struct{}, name string) error {
+	select {
+	case <-ch:
+		return nil
+	case <-time.After(3 * time.Second):
+		return fmt.Errorf("timed out waiting for %s", name)
+	}
+}
+
+func awaitLatency(t testing.TB, ch <-chan struct{}, name string) {
+	t.Helper()
+	if err := waitLatency(ch, name); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func latencyEvent(t *testing.T, event <-chan struct{}, want bool, name string) {
 	t.Helper()
 	synctest.Wait()
@@ -97,15 +114,17 @@ func TestLatencyInitPlaybackRequestTail(t *testing.T) {
 					r.URL.Path = "/videoplayback"
 				}
 				budget := membuffer.NewBudget(maxWork)
-				p := &youtube{budget: budget, keys: newKeyState()}
+				p := newTestYouTube(budget)
+				req, forward := plugin.NewHostHTTPRequest(r, plugin.HTTPRequestOptions{Budget: budget})
+				ex := &plugin.HTTPExchange{Request: req, Flow: testFlow}
 				if mode == "matched-warm-key" {
-					client, ok := identify(testFlow, r)
+					client, ok := identify(ex)
 					if !ok {
 						t.Fatal("fixture could not identify the client")
 					}
 					p.keys.observe(client, observedKey{sha256.Sum256(id), testKey, time.Hour}, time.Now())
 				}
-				response := plugin.NewResponse(testResponse(nil, "application/vnd.yt-ump"), budget)
+				response := plugin.NewHTTPResponse(testResponse(nil, "application/vnd.yt-ump"), budget)
 				entered, done := make(chan struct{}), make(chan struct{})
 				var wg sync.WaitGroup
 				t.Cleanup(func() {
@@ -118,8 +137,7 @@ func TestLatencyInitPlaybackRequestTail(t *testing.T) {
 						t.Error("budget was not released after request cleanup", budget.Status())
 					}
 				})
-				req, forward := plugin.NewHostRequest(r, plugin.RequestOptions{Budget: budget})
-				next := plugin.Handler(func(e *plugin.Exchange) (*plugin.Response, error) {
+				next := plugin.HTTPHandler(func(_ context.Context, e *plugin.HTTPExchange) (*plugin.HTTPResponse, error) {
 					close(entered)
 					wire := forwardRequest(t, forward)
 					defer wire.Body.Close()
@@ -131,11 +149,13 @@ func TestLatencyInitPlaybackRequestTail(t *testing.T) {
 				})
 				handler := next
 				if mode != "baseline" {
-					handler = p.Wrap(testFlow, next)
+					handler = func(ctx context.Context, e *plugin.HTTPExchange) (*plugin.HTTPResponse, error) {
+						return p.handle(ctx, e, next)
+					}
 				}
 				wg.Go(func() {
 					defer close(done)
-					if _, err := handler(&plugin.Exchange{Request: req}); err != nil {
+					if _, err := handler(t.Context(), ex); err != nil {
 						t.Error(err)
 					}
 				})
@@ -167,8 +187,8 @@ func TestLatencyPlayerResponseTail(t *testing.T) {
 					t.Fatal(err)
 				}
 				budget := membuffer.NewBudget(maxWork)
-				p := &youtube{budget: budget, keys: newKeyState()}
-				response := plugin.NewResponse(raw, budget)
+				p := newTestYouTube(budget)
+				response := plugin.NewHTTPResponse(raw, budget)
 				returned, done := make(chan struct{}), make(chan struct{})
 				var wg sync.WaitGroup
 				t.Cleanup(func() {
@@ -180,13 +200,16 @@ func TestLatencyPlayerResponseTail(t *testing.T) {
 						t.Error("budget was not released after response cleanup", budget.Status())
 					}
 				})
-				handler := plugin.Handler(func(*plugin.Exchange) (*plugin.Response, error) { return response, nil })
+				base := plugin.HTTPHandler(func(context.Context, *plugin.HTTPExchange) (*plugin.HTTPResponse, error) { return response, nil })
+				handler := base
 				if wrapped {
-					handler = p.Wrap(testFlow, handler)
+					handler = func(ctx context.Context, e *plugin.HTTPExchange) (*plugin.HTTPResponse, error) {
+						return p.handle(ctx, e, base)
+					}
 				}
 				wg.Go(func() {
 					defer close(done)
-					out, err := handler(&plugin.Exchange{Request: plugin.NewRequest(r, budget)})
+					out, err := handler(t.Context(), &plugin.HTTPExchange{Request: plugin.NewHTTPRequest(r, budget), Flow: testFlow})
 					if err != nil {
 						t.Error(err)
 						return

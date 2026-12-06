@@ -5,6 +5,7 @@ package youtube
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"io"
@@ -22,10 +23,10 @@ func TestEncryptedPlaybackOverHTTP2AndHTTP3(t *testing.T) {
 	for _, proto := range []int{2, 3} {
 		t.Run(fmt.Sprintf("h%d", proto), func(t *testing.T) {
 			budget := membuffer.NewBudget(128 << 20)
-			p := &youtube{budget: budget, keys: newKeyState()}
+			p := newTestYouTube(budget)
 			id := []byte("transport key")
 			r, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, url, nil)
-			clientID, _ := identify(testFlow, r)
+			clientID, _ := identify(&plugin.HTTPExchange{Request: plugin.NewHTTPRequest(r, budget), Flow: testFlow})
 			p.keys.observe(clientID, observedKey{sha256.Sum256(id), testKey, time.Hour}, time.Now())
 			h, d, want := testOnesie(t, 25, 1, true)
 			upstream := ytJoin(frame(10, h), frame(11, d), frame(21, []byte("media")))
@@ -33,8 +34,9 @@ func TestEncryptedPlaybackOverHTTP2AndHTTP3(t *testing.T) {
 				business := r.Clone(r.Context())
 				business.URL.Scheme = "https"
 				business.URL.Host = host
-				req, forward := plugin.NewHostRequest(business, plugin.RequestOptions{Budget: budget})
-				result, err := p.Wrap(testFlow, func(e *plugin.Exchange) (*plugin.Response, error) {
+				req, forward := plugin.NewHostHTTPRequest(business, plugin.HTTPRequestOptions{Budget: budget})
+				ex := &plugin.HTTPExchange{Request: req, Flow: testFlow}
+				result, err := p.handle(r.Context(), ex, func(_ context.Context, e *plugin.HTTPExchange) (*plugin.HTTPResponse, error) {
 					wire, err := forward()
 					if err != nil {
 						return nil, err
@@ -45,7 +47,7 @@ func TestEncryptedPlaybackOverHTTP2AndHTTP3(t *testing.T) {
 						return nil, err
 					}
 					return e.NewResponse(testResponse(upstream, "application/vnd.yt-ump")), nil
-				})(&plugin.Exchange{Request: req})
+				})
 				var response *http.Response
 				if err == nil {
 					response, _, err = plugin.TakeHTTPResponse(result)

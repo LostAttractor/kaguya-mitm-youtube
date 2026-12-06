@@ -52,14 +52,19 @@ func TestPublicHostComposition(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer host.Close()
-	if len(host.Status().Plugins) != 1 || host.Status().Plugins[0].Type != "youtube" {
-		t.Fatal(host.Status())
+	status := host.Status()
+	if len(status.Plugins) != 1 || status.Plugins[0].Type != "youtube" {
+		t.Fatal(status)
+	}
+	instStatus := status.Plugins[0]
+	if instStatus.Health != string(plugin.HealthHealthy) || len(instStatus.Operations) != 0 {
+		t.Fatalf("unexpected plugin status: %+v", instStatus)
 	}
 	var details struct {
-		Operations []any `json:"operations"`
+		CachedKeys int `json:"cached_keys"`
 	}
-	if err := json.Unmarshal(host.Status().Plugins[0].Details, &details); err != nil || details.Operations == nil || len(details.Operations) != 0 {
-		t.Fatal("public host did not expose an empty diagnostics report", err, details)
+	if err := json.Unmarshal(instStatus.Details, &details); err != nil || details.CachedKeys != 0 {
+		t.Fatal("public host did not expose status details", err, details)
 	}
 	for _, name := range []string{"youtubei.googleapis.com", "youtubei-att.googleapis.com", "rr1.googlevideo.com"} {
 		if host.Match(name, 443) != mitm.HTTPInspect {

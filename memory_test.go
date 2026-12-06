@@ -25,24 +25,6 @@ func TestWorkspaceAccountsAllocationRecords(t *testing.T) {
 	}
 }
 
-func TestWorkspaceAccountsCapacityAndGrowth(t *testing.T) {
-	w := ytWorkspace(t, 2*maxWork)
-	data, err := w.read(bytes.NewReader([]byte{1}), maxBody)
-	if err != nil || len(data) != 1 || cap(data) <= len(data) || w.used != int64(cap(data))+memoryOverhead || w.used != w.budget.Status().Used {
-		t.Fatal(len(data), cap(data), w.used, err, w.budget.Status())
-	}
-	w.close()
-	if err := w.reserve(maxWork - 2048 - memoryOverhead); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := w.read(bytes.NewReader(make([]byte, 4096)), maxBody); err == nil {
-		t.Fatal("read did not reserve headroom for peak growth")
-	}
-	if w.budget.Status().Peak > maxWork || w.used != w.budget.Status().Used {
-		t.Fatal(w.used, w.budget.Status())
-	}
-}
-
 func TestCodecCannotExceedTransactionLimit(t *testing.T) {
 	for _, algorithm := range []uint64{1, 2} {
 		w := ytWorkspace(t, 2*maxWork)

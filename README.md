@@ -6,7 +6,7 @@ This plugin relies on known protocol structures rather than universal client com
 
 ## Integration
 
-Requires a `kaguya` workspace with Go 1.27.2 or later providing the controlled-message API (`Handler` returning `*plugin.Response`, `Request`/`Response.Body()`), `BodyMemory`, and `SharedStates`. Clone this repository alongside `kaguya` and link it via `go.work` and `plugins.cfg`.
+Requires a `kaguya` workspace with Go 1.27.2 or later providing the v2 Plugin SDK (`plugin.Static`, `*plugin.Instance`, `HTTPMiddleware`, `HTTPRequest`/`HTTPResponse.Body()`), `BodyMemory`, `Outcomes`, `TraceRecorder`, and `SharedStates`. Clone this repository alongside `kaguya` and link it via `go.work` and `plugins.cfg`.
 
 Place this repository next to `kaguya`:
 
@@ -115,7 +115,7 @@ Keys are never fetched proactively; the plugin learns them passively from normal
 
 ### Observation and retention rules
 
-- **Passive config observation**: `/youtubei/v1/config` and `/youtubei/v1/log_event` use host `Body.Observe` for bounded observation as downstream reads the body. `Wrap` never pre-reads or waits for the full response, and only validated keys are stored.
+- **Passive config observation**: `/youtubei/v1/config` and `/youtubei/v1/log_event` use host `Body.Observe` for bounded observation as downstream reads the body. The HTTP middleware never pre-reads or waits for the full response, and only validated keys are stored.
 - **Device isolation and exact lookup**: Clients are identified by valid source MAC when available, otherwise by source IP, with recognizable YouTube Music user agents separated. Decryption is skipped if no client identity is available. Keys are matched only by an exact digest of the request's `encryptedClientKey` (never tried sequentially).
 - **`initplayback` request observation**: Identity-encoded `initplayback` uploads use `Body.Observe` as upstream reads the body, avoiding full pre-buffering before dialing upstream; compressed or multiply encoded uploads pass through unobserved. Observation stops when `next` returns, then key lookup runs. Early upstream responses, incomplete uploads, or insufficient observation budgets simply skip decryption without blocking the response, closing an active upload, or altering request bytes and errors.
 - **Cold-start refresh**: On cold start or key miss, removing `X-Youtube-Hot-Hash-Data` from `/log_event` prompts a fresh config while preserving authentication headers.
@@ -155,14 +155,15 @@ Key accounting details:
 
 ### Processing outcomes
 
-YouTube processing counters appear in the standard host status API under `details.operations`, with no extra command or toggle:
+YouTube processing counters are recorded via `RuntimeServices.Outcomes` and appear in the standard host status API under `operations` (and in `kaguya plugins youtube status`), with no extra toggle or duplicate counters:
 
 ```sh
+kaguya plugins youtube status
 kaguya plugins status --instance youtube --verbose
 kaguya plugins status --instance youtube --json
 ```
 
-Each row reports an `operation`, a `unit`, and nonzero `outcomes` (`outcome` and `count`). The Prometheus counter `kaguya_plugin_youtube_processing_total` exposes the same values with `operation`, `unit`, and `outcome` labels alongside the host's `plugin_type` and `plugin_instance` labels.
+Each row reports an `operation`, a `unit`, and nonzero `outcomes` (`outcome` and `count`). The Prometheus counter `kaguya_plugin_operations_total` exposes the exact same values with `operation` and `outcome` labels alongside the host's `plugin_type` and `plugin_instance` labels. When live Moon inspection is enabled, per-exchange attribution (matched rule, outcome, reason, and safe events such as `player_rewritten`, `ad_break_rewritten`, `ump_rewritten`) is also emitted via `ex.Trace()` with zero allocation cost when idle.
 
 Reading reports or metrics never reads bodies or mutates key-cache/refresh state. Zero rows are omitted, so an empty report simply means no decisions were recorded in the current instance.
 

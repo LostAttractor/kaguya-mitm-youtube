@@ -94,58 +94,46 @@ func (x *latencyExchange) wait(ctx context.Context, stage string) bool {
 	return true
 }
 
-type latencyPlugin struct {
-	plugin.HTTPPlugin
-	enabled bool
-	network *latencyNetwork
-}
-
-func (p *latencyPlugin) Close() error { return p.HTTPPlugin.(io.Closer).Close() }
-func (p *latencyPlugin) Wrap(flow plugin.Flow, next plugin.Handler) plugin.Handler {
-	observedNext := func(e *plugin.Exchange) (*plugin.Response, error) {
-		x := p.network.exchange(e.Request.Head)
-		if x != nil {
-			x.mark("next")
+func wrapLatencyInstance(inst *plugin.Instance, enabled bool, network *latencyNetwork) *plugin.Instance {
+	inner := inst.HTTP
+	wrapped := *inst
+	wrapped.HTTP = func(ctx context.Context, ex *plugin.HTTPExchange, next plugin.HTTPHandler) (*plugin.HTTPResponse, error) {
+		observedNext := func(ctx context.Context, e *plugin.HTTPExchange) (*plugin.HTTPResponse, error) {
+			x := network.exchange(e.Request.Head)
+			if x != nil {
+				x.mark("next")
+			}
+			r, err := next(ctx, e)
+			if x != nil {
+				x.mark("upstreamHeaders")
+			}
+			return r, err
 		}
-		r, err := next(e)
-		if x != nil {
-			x.mark("upstreamHeaders")
-		}
-		return r, err
-	}
-	wrapped := plugin.Handler(observedNext)
-	if p.enabled {
-		wrapped = p.HTTPPlugin.Wrap(flow, wrapped)
-	}
-	return func(e *plugin.Exchange) (*plugin.Response, error) {
-		x := p.network.exchange(e.Request.Head)
+		x := network.exchange(ex.Request.Head)
 		if x != nil {
 			x.mu.Lock()
-			x.connection, _ = plugin.IDs(e.Request.Head.Context())
+			if ex.ConnectionID != "" {
+				x.connection = ex.ConnectionID
+			} else {
+				x.connection, _ = plugin.IDs(ex.Request.Head.Context())
+			}
 			x.mu.Unlock()
 		}
-		r, err := wrapped(e)
+		var (
+			r   *plugin.HTTPResponse
+			err error
+		)
+		if enabled && inner != nil {
+			r, err = inner(ctx, ex, observedNext)
+		} else {
+			r, err = observedNext(ctx, ex)
+		}
 		if x != nil {
 			x.mark("wrapReturn")
 		}
 		return r, err
 	}
-}
-
-func waitLatency(ch <-chan struct{}, name string) error {
-	select {
-	case <-ch:
-		return nil
-	case <-time.After(3 * time.Second):
-		return fmt.Errorf("timed out waiting for %s", name)
-	}
-}
-
-func awaitLatency(t testing.TB, ch <-chan struct{}, name string) {
-	t.Helper()
-	if err := waitLatency(ch, name); err != nil {
-		t.Fatal(err)
-	}
+	return &wrapped
 }
 
 func awaitLatencyBudget(t testing.TB, budget *membuffer.Budget) {
@@ -369,15 +357,18 @@ func newLatencyNetwork(t testing.TB, proto int, mode string) *latencyNetwork {
 			if err != nil {
 				return plugin.Configured{}, err
 			}
-			build := cfg.Build
-			cfg.Build = func(ctx context.Context, services plugin.RuntimeServices) (plugin.Plugin, error) {
-				p, err := build(ctx, services)
-				if err != nil {
-					return nil, err
-				}
-				return &latencyPlugin{p.(plugin.HTTPPlugin), mode != "host", n}, nil
-			}
-			return cfg, nil
+			build := cfg.BuildFunc()
+			return plugin.Static(plugin.StaticOptions{
+				Config: cfg.ConfigValue(),
+				Plan:   cfg.StaticPlan(),
+				Build: func(ctx context.Context, services plugin.RuntimeServices) (*plugin.Instance, error) {
+					inst, err := build(ctx, services)
+					if err != nil {
+						return nil, err
+					}
+					return wrapLatencyInstance(inst, mode != "host", n), nil
+				},
+			}), nil
 		}}
 		configured, err := pluginhost.Configure(map[string]plugin.Definition{"youtube": definition}, []plugin.Spec{{ID: "youtube", Type: "youtube", Config: &config_parser.Section{Name: "youtube"}}})
 		if err != nil {

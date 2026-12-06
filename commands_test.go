@@ -6,7 +6,6 @@ package youtube
 import (
 	"bytes"
 	"context"
-	"encoding/json/v2"
 	"strings"
 	"testing"
 
@@ -18,33 +17,22 @@ import (
 )
 
 func TestYouTubeStatusCommand(t *testing.T) {
-	report := diagnosticReport{
-		Operations: []operationReport{
-			{
-				Operation: "player",
-				Unit:      "request",
-				Outcomes: []outcomeReport{
-					{Outcome: "rewritten", Count: 42},
-					{Outcome: "not_modified", Count: 15},
-				},
-			},
-			{
-				Operation: "ump",
-				Unit:      "control_candidate",
-				Outcomes: []outcomeReport{
-					{Outcome: "rewritten", Count: 8},
-					{Outcome: "authentication_failed", Count: 1},
-				},
-			},
-		},
-	}
-	rawDetails, err := json.Marshal(report)
-	if err != nil {
-		t.Fatal(err)
-	}
 	snapshot := api.PluginStatus{
 		Plugins: []api.PluginInstanceStatus{
-			{ID: "youtube", Type: "youtube", Enabled: true, State: "active", HTTPActive: true, Details: rawDetails},
+			{
+				ID:         "youtube",
+				Type:       "youtube",
+				Enabled:    true,
+				State:      "active",
+				HTTPActive: true,
+				Operations: []api.PluginOperationCount{
+					{Operation: "player", Outcome: "rewritten", Count: 42},
+					{Operation: "player", Outcome: "not_modified", Count: 15},
+					{Operation: "config_observation", Outcome: "key_observed", Count: 3},
+					{Operation: "ump", Outcome: "rewritten", Count: 8},
+					{Operation: "ump", Outcome: "authentication_failed", Count: 1},
+				},
+			},
 		},
 	}
 	fetch := func(context.Context) (api.PluginStatus, error) { return snapshot, nil }
@@ -71,6 +59,7 @@ func TestYouTubeStatusCommand(t *testing.T) {
 		"OPERATION", "UNIT", "OUTCOME", "COUNT",
 		"player", "request", "rewritten", "42",
 		"not_modified", "15",
+		"config", "observation", "key_observed", "3",
 		"ump", "control_candidate", "authentication_failed", "1",
 	} {
 		if !strings.Contains(got, want) {
@@ -94,7 +83,7 @@ func TestYouTubeStatusCommand(t *testing.T) {
 		t.Fatalf("missing semantic outcome colors:\n%q", out.String())
 	}
 
-	// --json emits newline-terminated PluginStatus preserving full details.
+	// --json emits newline-terminated PluginStatus preserving full operations.
 	out.Reset()
 	jsonCmd := Commands(plugincli.Services{Status: fetch})[0]
 	jsonCmd.SetOut(&out)
@@ -122,24 +111,25 @@ func TestYouTubeStatusCommand(t *testing.T) {
 }
 
 func TestYouTubeStatusEdgeCasesAndInstanceInheritance(t *testing.T) {
-	// Empty operations, disabled (including null details), missing/null details, and narrow width + ANSI sanitization.
-	empty, err := renderYouTubeStatus([]plugincli.DecodedInstance[diagnosticReport]{
+	// Empty operations, disabled, unrelated plugin types, and narrow width + ANSI sanitization.
+	empty, err := renderYouTubeStatus([]api.PluginInstanceStatus{
 		{
-			Status:     api.PluginInstanceStatus{ID: "yt\x1b[31m\n1", Type: "youtube", Enabled: true},
-			HasDetails: true,
-			Report: diagnosticReport{Operations: []operationReport{{
-				Operation: "play\u001b[31mer\u001b[0m",
-				Unit:      "req\nuest",
-				Outcomes:  []outcomeReport{{Outcome: "rew\u001b[31mritten\u001b[0m", Count: 1}},
-			}}},
+			ID:      "yt\x1b[31m\n1",
+			Type:    "youtube",
+			Enabled: true,
+			Operations: []api.PluginOperationCount{
+				{Operation: "play\u001b[31mer\u001b[0m", Outcome: "rew\u001b[31mritten\u001b[0m", Count: 1},
+			},
 		},
 		{
-			Status:     api.PluginInstanceStatus{ID: "yt-empty", Enabled: true},
-			HasDetails: true,
-			Report:     diagnosticReport{Operations: []operationReport{{Operation: "player"}}},
+			ID:      "yt-empty",
+			Enabled: true,
+			Operations: []api.PluginOperationCount{
+				{Operation: "player", Outcome: "rewritten", Count: 0},
+			},
 		},
-		{Status: api.PluginInstanceStatus{ID: "unrelated", Type: "surge", Enabled: true}},
-		{Status: api.PluginInstanceStatus{ID: "yt-off", Type: "youtube", Enabled: false, State: "disabled"}, HasDetails: false},
+		{ID: "unrelated", Type: "surge", Enabled: true},
+		{ID: "yt-off", Type: "youtube", Enabled: false, State: "disabled"},
 	}, clitable.PlainTheme(60))
 	if err != nil {
 		t.Fatal(err)
@@ -158,26 +148,14 @@ func TestYouTubeStatusEdgeCasesAndInstanceInheritance(t *testing.T) {
 		}
 	}
 
-	for _, raw := range [][]byte{nil, []byte("   "), []byte("null")} {
-		cmd := newStatusCommand(func(context.Context) (api.PluginStatus, error) {
-			return api.PluginStatus{Plugins: []api.PluginInstanceStatus{{ID: "private\nid\x1b[31m", Type: "youtube", Enabled: true, Details: raw}}}, nil
-		})
-		cmd.SetOut(&bytes.Buffer{})
-		cmd.SetErr(&bytes.Buffer{})
-		cmd.SetArgs([]string{"--color", "never"})
-		if err := cmd.ExecuteContext(t.Context()); err == nil || !strings.Contains(err.Error(), "plugins.private id:") || !strings.Contains(err.Error(), "administrator access") {
-			t.Fatalf("details=%q expected administrator access hint with sanitized instance ID, got %v", string(raw), err)
-		}
-	}
-
 	// Mounted under `plugins --instance` via NewPluginGroup (no flag shadowing).
 	root := &cobra.Command{Use: "plugins"}
 	var instance string
 	root.PersistentFlags().StringVar(&instance, "instance", "", "Query only this plugin instance")
 	fetch := func(context.Context) (api.PluginStatus, error) {
 		return api.PluginStatus{Plugins: []api.PluginInstanceStatus{
-			{ID: "yt-a", Type: "youtube", Enabled: true, Details: []byte(`{"operations":[]}`)},
-			{ID: "yt-b", Type: "youtube", Enabled: true, Details: []byte(`{"operations":[]}`)},
+			{ID: "yt-a", Type: "youtube", Enabled: true},
+			{ID: "yt-b", Type: "youtube", Enabled: true},
 		}}, nil
 	}
 	group, custom := plugincli.NewPluginGroup("youtube", plugincli.Services{Status: fetch}, &instance, Commands, nil)

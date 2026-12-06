@@ -5,10 +5,8 @@ package youtube
 
 import (
 	"context"
-	"io"
 	"unsafe"
 
-	"github.com/LostAttractor/kaguya/common/fileio"
 	"github.com/LostAttractor/kaguya/pkg/membuffer"
 )
 
@@ -56,24 +54,6 @@ func (w *workspace) alloc(n int) ([]byte, error) {
 		return nil, err
 	}
 	return make([]byte, n), nil
-}
-
-func (w *workspace) read(r io.Reader, limit int64) ([]byte, error) {
-	if err := w.reserve(0); err != nil {
-		return nil, err
-	}
-	slot := w.memory
-	limit = min(limit, (maxWork-w.used)/2-1)
-	if limit <= 0 {
-		return nil, membuffer.ErrTooLarge
-	}
-	v, err := membuffer.Read(fileio.NewContextReader(w.ctx, r), limit, w.budget)
-	if v != nil {
-		slot.view = v
-		w.used += int64(cap(v.Bytes()))
-		return v.Bytes(), err
-	}
-	return nil, err
 }
 
 func (w *workspace) close() {

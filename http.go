@@ -4,6 +4,7 @@
 package youtube
 
 import (
+	"cmp"
 	"context"
 	"io"
 	"mime"
@@ -12,7 +13,7 @@ import (
 	"time"
 
 	"github.com/LostAttractor/kaguya/component/plugin"
-	"github.com/LostAttractor/kaguya/pkg/membuffer"
+	"github.com/sirupsen/logrus"
 )
 
 func classifyRequest(r *http.Request) operation {
@@ -52,143 +53,165 @@ func classifyRequest(r *http.Request) operation {
 	}
 }
 
-func (p *youtube) Wrap(flow plugin.Flow, next plugin.Handler) plugin.Handler {
-	return func(e *plugin.Exchange) (*plugin.Response, error) {
-		r := e.Request.Head
-		op := classifyRequest(r)
-		if op == opUnmatched {
-			return next(e)
-		}
-		result := notModified
-		defer func() { p.stats.record(op, result) }()
-		if r.Header.Get("Range") != "" {
-			result = rangeBypass
-			response, err := next(e)
-			if err != nil {
-				result = errorOutcome(err, upstreamFailure)
-			}
-			return response, err
-		}
-		client, identified := identify(flow, r)
-		if op == opLogRequest && identified && p.keys.shouldRefresh(client, time.Now()) {
-			r.Header.Del("X-Youtube-Hot-Hash-Data")
-		}
-		var key keyMaterial
-		var hasKey bool
-		var stop func()
-		keyResult := requestUnavailable
-		if op == opInitPlayback {
-			switch {
-			case !identified:
-				keyResult = clientUnidentified
-			case !identityEncoding(r.Header.Values("Content-Encoding")...):
-				keyResult = unsupportedEncoding
-			default:
-				if obsStop, err := e.Request.Body().Observe(maxRequest, func(data []byte) {
-					if encrypted, err := requestKey(data); err == nil {
-						key, hasKey = p.keys.selectKey(client, encrypted, time.Now())
-						if !hasKey {
-							keyResult = keyMissing
-						}
-					}
-				}); err == nil {
-					stop = obsStop
-					defer stop()
-				}
-			}
-		}
-		response, err := next(e)
-		if stop != nil {
-			stop()
-		}
+func (p *youtube) handle(ctx context.Context, ex *plugin.HTTPExchange, next plugin.HTTPHandler) (*plugin.HTTPResponse, error) {
+	r := ex.Request.Head
+	op := classifyRequest(r)
+	tr := ex.Trace()
+	if op == opUnmatched {
+		tr.SetOutcome("pass")
+		tr.SetReason("unmatched")
+		return next(ctx, ex)
+	}
+	tr.SetRule(operations[op].name)
+	tr.SetAttr("operation", operations[op].name)
+	result := notModified
+	reason := ""
+	defer func() {
+		p.stats.record(op, result)
+		tr.SetOutcome(outcomeNames[result])
+		tr.SetReason(cmp.Or(reason, outcomeNames[result]))
+	}()
+	if r.Header.Get("Range") != "" {
+		result = rangeBypass
+		response, err := next(ctx, ex)
 		if err != nil {
 			result = errorOutcome(err, upstreamFailure)
-			if response != nil {
-				_ = response.Close()
-			}
-			return nil, err
 		}
-		head := response.Head
-		if head.StatusCode != http.StatusOK {
-			result = statusBypass
-			return response, nil
-		}
-		if head.Header.Get("Content-Range") != "" {
-			result = rangeBypass
-			return response, nil
-		}
-		if op == opInitPlayback {
-			media, _, err := mime.ParseMediaType(head.Header.Get("Content-Type"))
-			if err != nil || media != "application/vnd.yt-ump" {
-				result = unsupportedResponse
-				return response, nil
-			}
-			if !identityEncoding(head.Header.Values("Content-Encoding")...) {
-				result = unsupportedEncoding
-				return response, nil
-			}
-			result = keyResult
-			if hasKey {
-				ctx := r.Context()
-				if err := response.Body().Transform(func(source io.ReadCloser) (io.ReadCloser, error) {
-					body := newUMPBody(ctx, source, p.budget, key)
-					body.observation = &p.observation
-					body.stats = &p.stats
-					return body, nil
-				}); err != nil {
-					result = errorOutcome(err, processingFailure)
-					_ = response.Close()
-					return nil, err
+		return response, err
+	}
+	client, identified := identify(ex)
+	if op == opLogRequest && identified && p.keys.shouldRefresh(client, time.Now()) {
+		r.Header.Del("X-Youtube-Hot-Hash-Data")
+		tr.Event("hot_hash_stripped")
+	}
+	var key keyMaterial
+	var hasKey bool
+	var stop func()
+	keyResult := requestUnavailable
+	if op == opInitPlayback {
+		switch {
+		case !identified:
+			keyResult = clientUnidentified
+		case !identityEncoding(r.Header.Values("Content-Encoding")...):
+			keyResult = unsupportedEncoding
+		default:
+			if obsStop, err := ex.Request.Body().Observe(maxRequest, func(data []byte) {
+				if encrypted, err := requestKey(data); err == nil {
+					key, hasKey = p.keys.selectKey(client, encrypted, time.Now())
+					if !hasKey {
+						keyResult = keyMissing
+					}
 				}
-				result = streaming
+			}); err == nil {
+				stop = obsStop
+				defer stop()
 			}
-			if err := response.SetDelivery(plugin.DeliveryStreaming); err != nil {
+		}
+	}
+	response, err := next(ctx, ex)
+	if stop != nil {
+		stop()
+	}
+	if err != nil {
+		result = errorOutcome(err, upstreamFailure)
+		if response != nil {
+			_ = response.Close()
+		}
+		return nil, err
+	}
+	head := response.Head
+	if head.StatusCode != http.StatusOK {
+		result = statusBypass
+		return response, nil
+	}
+	if head.Header.Get("Content-Range") != "" {
+		result = rangeBypass
+		return response, nil
+	}
+	if op == opInitPlayback {
+		media, _, err := mime.ParseMediaType(head.Header.Get("Content-Type"))
+		if err != nil || media != "application/vnd.yt-ump" {
+			result = unsupportedResponse
+			return response, nil
+		}
+		if !identityEncoding(head.Header.Values("Content-Encoding")...) {
+			result = unsupportedEncoding
+			return response, nil
+		}
+		result = keyResult
+		if hasKey {
+			if err := response.Body().Transform(func(source io.ReadCloser) (io.ReadCloser, error) {
+				body := newUMPBody(ctx, source, p.budget, key)
+				body.observation = &p.observation
+				body.logger = ex.Logger()
+				body.stats = &p.stats
+				body.trace = tr
+				return body, nil
+			}); err != nil {
 				result = errorOutcome(err, processingFailure)
 				_ = response.Close()
 				return nil, err
 			}
-			return response, nil
+			result = streaming
+			tr.Event("ump_transform_installed")
 		}
-		jsonBody, valid := bodyType(head.Header.Get("Content-Type"))
-		if !valid || op == opAdBreak && !jsonBody || op == opWatch && jsonBody {
+		if err := response.SetDelivery(plugin.DeliveryStreaming); err != nil {
+			result = errorOutcome(err, processingFailure)
+			_ = response.Close()
+			return nil, err
+		}
+		tr.SetAttr("delivery", "streaming")
+		return response, nil
+	}
+	jsonBody, valid := bodyType(head.Header.Get("Content-Type"))
+	if !valid || op == opAdBreak && !jsonBody || op == opWatch && jsonBody {
+		result = unsupportedResponse
+		return response, nil
+	}
+	encoding, supported := contentEncoding(head.Header.Values("Content-Encoding")...)
+	if !supported {
+		result = unsupportedEncoding
+		return response, nil
+	}
+	if head.ContentLength > maxBody {
+		result = sizeLimit
+		return response, nil
+	}
+	format := "protobuf"
+	if jsonBody {
+		format = "json"
+	}
+	tr.SetAttr("format", format)
+	tr.SetAttr("encoding", encoding)
+	if op == opConfigRequest || op == opLogRequest {
+		if jsonBody {
 			result = unsupportedResponse
 			return response, nil
 		}
-		encoding, supported := contentEncoding(head.Header.Values("Content-Encoding")...)
-		if !supported {
-			result = unsupportedEncoding
+		if !identified {
+			result = clientUnidentified
 			return response, nil
 		}
-		if head.ContentLength > maxBody {
-			result = sizeLimit
-			return response, nil
+		observation := opConfig
+		if op == opLogRequest {
+			observation = opLogEvent
 		}
-		if op == opConfigRequest || op == opLogRequest {
-			if jsonBody {
-				result = unsupportedResponse
-				return response, nil
-			}
-			if !identified {
-				result = clientUnidentified
-				return response, nil
-			}
-			observation := opConfig
-			if op == opLogRequest {
-				observation = opLogEvent
-			}
-			p.observeConfiguration(r.Context(), response, client, encoding, observation)
-			result = observing
-			return response, nil
-		}
-		result = p.rewriteResponse(r.Context(), response, op, jsonBody, encoding)
+		tr.SetAttr("mode", "passive_observe")
+		p.observeConfiguration(ctx, response, client, encoding, observation, tr)
+		result = observing
 		return response, nil
 	}
+	result, reason = p.rewriteResponse(ctx, ex.Logger(), response, op, jsonBody, encoding, tr)
+	return response, nil
 }
 
-func (p *youtube) observeConfiguration(ctx context.Context, response *plugin.Response, client clientID, encoding string, op operation) {
+func (p *youtube) observeConfiguration(ctx context.Context, response *plugin.HTTPResponse, client clientID, encoding string, op operation, tr *plugin.TraceRecorder) {
 	_, _ = response.Body().Observe(maxBody, func(data []byte) {
 		result := unrecognized
-		defer func() { p.stats.record(op, result) }()
+		defer func() {
+			p.stats.record(op, result)
+			tr.Event("config_key_observation", plugin.TraceAttr{Key: "outcome", Value: outcomeNames[result]})
+		}()
 		w := &workspace{ctx: ctx, budget: p.budget, used: int64(cap(data))}
 		defer w.close()
 		data, err := decodeContent(data, encoding, w)
@@ -206,19 +229,19 @@ func (p *youtube) observeConfiguration(ctx context.Context, response *plugin.Res
 	})
 }
 
-func (p *youtube) rewriteResponse(ctx context.Context, response *plugin.Response, op operation, jsonBody bool, encoding string) outcome {
+func (p *youtube) rewriteResponse(ctx context.Context, logger *logrus.Entry, response *plugin.HTTPResponse, op operation, jsonBody bool, encoding string, tr *plugin.TraceRecorder) (outcome, string) {
 	snapshot, err := response.Body().Snapshot(ctx, maxBody)
 	if err != nil {
 		snapshot.Close()
-		return errorOutcome(err, readFailure)
+		return errorOutcome(err, readFailure), ""
 	}
 	defer snapshot.Close()
-	defer p.observation.stage("memory_transform", time.Now())
+	defer p.observation.stageWith(logger, "memory_transform", time.Now())
 	w := &workspace{ctx: ctx, budget: p.budget, used: int64(cap(snapshot.Bytes()))}
 	defer w.close()
 	data, err := decodeContent(snapshot.Bytes(), encoding, w)
 	if err != nil {
-		return errorOutcome(err, invalidData)
+		return errorOutcome(err, invalidData), ""
 	}
 	var changed bool
 	if op == opAdBreak {
@@ -231,23 +254,23 @@ func (p *youtube) rewriteResponse(ctx context.Context, response *plugin.Response
 		data, changed, err = rewriteMessage(data, kind, jsonBody, w)
 	}
 	if err != nil {
-		return errorOutcome(err, invalidData)
+		return errorOutcome(err, invalidData), ""
 	}
 	if !changed {
-		return notModified
+		return notModified, ""
 	}
 	if int64(len(data)) > maxWork-w.used {
-		return sizeLimit
+		return sizeLimit, ""
 	}
-	view, err := membuffer.Copy(data, p.budget)
-	if err != nil {
-		return errorOutcome(err, processingFailure)
+	if err := response.Body().ReplaceBytes(data); err != nil {
+		return errorOutcome(err, processingFailure), ""
 	}
-	defer view.Close()
-	if err := response.Body().Replace(view); err != nil {
-		return errorOutcome(err, processingFailure)
+	if op == opAdBreak {
+		tr.Event("ad_break_rewritten")
+		return rewritten, "ad_throttled_enabled"
 	}
-	return rewritten
+	tr.Event("player_rewritten")
+	return rewritten, "player_rewritten"
 }
 
 func identityEncoding(values ...string) bool {

@@ -12,14 +12,24 @@ import (
 	"io"
 	"net/http"
 	"reflect"
+	"slices"
 	"sync"
 	"testing"
 
 	"github.com/LostAttractor/kaguya/component/plugin"
+	"github.com/LostAttractor/kaguya/component/plugin/plugintest"
 	"github.com/LostAttractor/kaguya/pkg/config_parser"
 	"github.com/LostAttractor/kaguya/pkg/membuffer"
 	"github.com/prometheus/client_golang/prometheus"
 )
+
+func newTestYouTube(budget *membuffer.Budget) *youtube {
+	return &youtube{
+		budget: budget,
+		keys:   newKeyState(),
+		stats:  diagnostics{outcomes: plugin.NewOutcomeRecorder()},
+	}
+}
 
 func TestContentEncodingAdmission(t *testing.T) {
 	for _, test := range []struct {
@@ -65,15 +75,16 @@ func TestHTTPUnsupportedResponseBypass(t *testing.T) {
 			}
 			headers := response.Header.Clone()
 			budget := membuffer.NewBudget(128 << 20)
-			p := &youtube{budget: budget, keys: newKeyState()}
+			p := newTestYouTube(budget)
 			defer p.keys.Close()
 			r, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://youtubei.googleapis.com/youtubei/v1/"+test.path, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			result, err := p.Wrap(testFlow, func(e *plugin.Exchange) (*plugin.Response, error) {
+			ex := &plugin.HTTPExchange{Request: plugin.NewHTTPRequest(r, budget), Flow: testFlow}
+			result, err := p.handle(t.Context(), ex, func(_ context.Context, e *plugin.HTTPExchange) (*plugin.HTTPResponse, error) {
 				return e.NewResponse(response), nil
-			})(&plugin.Exchange{Request: plugin.NewRequest(r, budget)})
+			})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -106,31 +117,60 @@ func TestHTTPUnsupportedResponseBypass(t *testing.T) {
 
 func assertOutcomes(t *testing.T, stats *diagnostics, op operation, want map[outcome]uint64) {
 	t.Helper()
+	got := make(map[string]uint64)
+	if stats != nil && stats.outcomes != nil {
+		for _, entry := range stats.outcomes.Snapshot() {
+			if entry.Operation == operations[op].key {
+				got[entry.Outcome] = entry.Count
+			}
+		}
+	}
 	for result := range outcomeCount {
-		if got := stats.counts[op][result].Load(); got != want[result] {
-			t.Fatalf("%s/%s: %s=%d want=%d; report=%+v", operations[op].name, operations[op].unit, outcomeNames[result], got, want[result], stats.snapshot())
+		name := outcomeNames[result]
+		if got[name] != want[result] {
+			t.Fatalf("%s/%s: %s=%d want=%d; snapshot=%+v", operations[op].name, operations[op].unit, name, got[name], want[result], stats.outcomes.Snapshot())
 		}
 	}
 }
 
-func diagnosticPlugin(t *testing.T, registry prometheus.Registerer) *youtube {
+func diagnosticPlugin(t *testing.T, registry prometheus.Registerer) (*youtube, *plugin.Instance) {
 	t.Helper()
 	configured, err := Configure(plugin.Spec{ID: "youtube", Type: "youtube", Config: &config_parser.Section{Name: "youtube"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	instance, err := configured.Build(t.Context(), plugin.RuntimeServices{BodyMemory: membuffer.NewBudget(maxWork), Metrics: registry})
+	outcomes := plugin.NewOutcomeRecorder()
+	inst, err := configured.BuildFunc()(t.Context(), plugin.RuntimeServices{
+		BodyMemory: membuffer.NewBudget(maxWork),
+		Metrics:    registry,
+		Outcomes:   outcomes,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := instance.(*youtube)
-	t.Cleanup(func() { p.Close() })
-	return p
+	if registry != nil {
+		if err := registry.Register(outcomes); err != nil {
+			_ = inst.Close()
+			t.Fatal(err)
+		}
+		if inst.Metrics != nil {
+			if err := registry.Register(inst.Metrics); err != nil {
+				_ = inst.Close()
+				t.Fatal(err)
+			}
+		}
+	}
+	p, ok := plugin.InstanceState[*youtube](inst)
+	if !ok {
+		t.Fatal("missing youtube state")
+	}
+	t.Cleanup(func() { _ = inst.Close() })
+	return p, inst
 }
 
-func TestDiagnosticsReportAndMetrics(t *testing.T) {
+func TestDiagnosticsOutcomesAndMetrics(t *testing.T) {
 	registry := prometheus.NewRegistry()
-	p := diagnosticPlugin(t, registry)
+	p, inst := diagnosticPlugin(t, registry)
 	var writers sync.WaitGroup
 	for range 8 {
 		writers.Go(func() {
@@ -141,7 +181,7 @@ func TestDiagnosticsReportAndMetrics(t *testing.T) {
 		})
 	}
 	for range 20 {
-		if _, err := json.Marshal(p.Report()); err != nil {
+		if _, err := json.Marshal(inst.Report()); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := registry.Gather(); err != nil {
@@ -153,11 +193,10 @@ func TestDiagnosticsReportAndMetrics(t *testing.T) {
 	p.stats.record(opConfig, keyObserved)
 	assertOutcomes(t, &p.stats, opAdBreak, map[outcome]uint64{rewritten: 8000})
 	assertOutcomes(t, &p.stats, opUMP, map[outcome]uint64{notModified: 8000})
+
 	want := make(map[string]uint64)
-	for _, op := range p.Report().(diagnosticReport).Operations {
-		for _, result := range op.Outcomes {
-			want[op.Operation+"/"+op.Unit+"/"+result.Outcome] = result.Count
-		}
+	for _, entry := range p.stats.outcomes.Snapshot() {
+		want[entry.Operation+"/"+entry.Outcome] = entry.Count
 	}
 	got := make(map[string]uint64)
 	families, err := registry.Gather()
@@ -165,7 +204,7 @@ func TestDiagnosticsReportAndMetrics(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, family := range families {
-		if family.GetName() != "youtube_processing_total" {
+		if family.GetName() != "operations_total" {
 			continue
 		}
 		for _, metric := range family.Metric {
@@ -173,28 +212,30 @@ func TestDiagnosticsReportAndMetrics(t *testing.T) {
 			for _, label := range metric.Label {
 				labels[label.GetName()] = label.GetValue()
 			}
-			got[labels["operation"]+"/"+labels["unit"]+"/"+labels["outcome"]] = uint64(metric.Counter.GetValue())
+			got[labels["operation"]+"/"+labels["outcome"]] = uint64(metric.Counter.GetValue())
 		}
 	}
 	expected := map[string]uint64{
-		"ad_break/request/rewritten":         8000,
-		"ump/control_candidate/not_modified": 8000,
-		"config/request/observing":           1,
-		"config/observation/key_observed":    1,
+		"ad_break/rewritten":              8000,
+		"ump/not_modified":                8000,
+		"config/observing":                1,
+		"config_observation/key_observed": 1,
 	}
 	if !reflect.DeepEqual(got, expected) || !reflect.DeepEqual(want, expected) {
-		t.Fatal("Report and Prometheus disagree", got, want, expected)
+		t.Fatal("Outcomes snapshot and Prometheus disagree", got, want, expected)
 	}
-	if !reflect.DeepEqual(p.Report(), p.Report()) {
+	if inst.Health == nil || inst.Health().State != plugin.HealthHealthy {
+		t.Fatalf("unexpected health: %+v", inst.Health())
+	}
+	if !reflect.DeepEqual(inst.Report(), inst.Report()) {
 		t.Fatal("reporting changed diagnostic state")
 	}
 	seen := make(map[string]bool)
 	for _, op := range operations {
-		key := op.name + "/" + op.unit
-		if op.name == "" || op.unit == "" || seen[key] {
+		if op.key == "" || op.name == "" || op.unit == "" || seen[op.key] {
 			t.Fatal("invalid or duplicate diagnostic operation", op)
 		}
-		seen[key] = true
+		seen[op.key] = true
 	}
 	for _, name := range outcomeNames {
 		if name == "" {
@@ -203,46 +244,21 @@ func TestDiagnosticsReportAndMetrics(t *testing.T) {
 	}
 }
 
-type diagnosticStates struct{ releases int }
-
-func (s *diagnosticStates) Acquire(_ context.Context, _ string, create func() (io.Closer, error)) (io.Closer, func() error, error) {
-	state, err := create()
-	if err != nil {
-		return nil, nil, err
-	}
-	return state, func() error { s.releases++; return state.Close() }, nil
-}
-
-func TestDiagnosticRegistrationFailure(t *testing.T) {
-	registry := prometheus.NewRegistry()
-	registry.MustRegister(prometheus.NewGauge(prometheus.GaugeOpts{Name: "youtube_processing_total", Help: "Conflicting descriptor for the fixture."}))
-	states := new(diagnosticStates)
-	configured, err := Configure(plugin.Spec{Config: &config_parser.Section{Name: "youtube"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	p, err := configured.Build(t.Context(), plugin.RuntimeServices{BodyMemory: membuffer.NewBudget(maxWork), Metrics: registry, SharedStates: states})
-	if err == nil || p != nil || states.releases != 1 {
-		t.Fatal("registration failure retained a key-state lease", err, states.releases)
-	}
-	families, err := registry.Gather()
-	if err != nil || len(families) != 1 || families[0].GetName() != "youtube_processing_total" {
-		t.Fatal("failed registration published partial collectors", err, families)
-	}
-}
-
 func TestDiagnosticRangeFailureAndPrivacy(t *testing.T) {
 	for _, failure := range []error{errors.New("private-error-marker"), context.Canceled} {
-		p := diagnosticPlugin(t, nil)
+		p, inst := diagnosticPlugin(t, nil)
 		r, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://youtubei.googleapis.com/youtubei/v1/player/ad_break?secret=private-query-marker", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		r.Header.Set("Range", "bytes=0-")
 		r.Header.Set("Authorization", "private-auth-marker")
-		result, err := p.Wrap(testFlow, func(*plugin.Exchange) (*plugin.Response, error) { return nil, failure })(
-			&plugin.Exchange{Request: plugin.NewRequest(r, p.budget)})
-		if result != nil || !errors.Is(err, failure) {
+		ex := plugintest.NewHTTPExchange(r, p.budget)
+		ex.Flow = testFlow
+		res, err := plugintest.RunHTTP(t.Context(), inst, ex, func(context.Context, *plugin.HTTPExchange) (*plugin.HTTPResponse, error) {
+			return nil, failure
+		})
+		if !errors.Is(err, failure) {
 			t.Fatal("bypassed upstream failure was not preserved", err)
 		}
 		want := upstreamFailure
@@ -250,17 +266,101 @@ func TestDiagnosticRangeFailureAndPrivacy(t *testing.T) {
 			want = canceled
 		}
 		assertOutcomes(t, &p.stats, opAdBreak, map[outcome]uint64{want: 1})
-		report, err := json.Marshal(p.Report())
+		if res.Trace.Rule != "ad_break" || res.Trace.Outcome != outcomeNames[want] {
+			t.Fatalf("unexpected trace: %+v", res.Trace)
+		}
+		report, err := json.Marshal(inst.Report())
 		if err != nil || bytes.Contains(report, []byte("private-")) || bytes.Contains(report, []byte("googleapis")) {
 			t.Fatal("diagnostics exposed request or error contents", err)
 		}
+		traceJSON, err := json.Marshal(res.Trace)
+		if err != nil || bytes.Contains(traceJSON, []byte("private-")) {
+			t.Fatal("trace exposed private request or error contents", err, string(traceJSON))
+		}
+	}
+}
+
+func TestTraceRecorderAttribution(t *testing.T) {
+	p, inst := diagnosticPlugin(t, nil)
+	keyIDBytes := []byte("super-secret-encrypted-key-id")
+
+	for _, tc := range []struct {
+		name, path, mime string
+		body             []byte
+		rule, outcome    string
+		reason           string
+		attrKey, attrVal string
+		wantEvent        string
+		forbidBytes      []byte
+	}{
+		{"player", "/youtubei/v1/player", "application/x-protobuf", ytPlayer(ytPlacement()), "player", "rewritten", "player_rewritten", "format", "protobuf", "player_rewritten", nil},
+		{"tracking_only", "/youtubei/v1/player", "application/json", []byte("{" + ytJSONGuard + `,"playbackTracking":{"pageadViewthroughconversion":{}}}`), "player", "rewritten", "player_rewritten", "format", "json", "player_rewritten", nil},
+		{"ad_break", "/youtubei/v1/player/ad_break", "application/json", []byte(`{"adThrottled":false}`), "ad_break", "rewritten", "ad_throttled_enabled", "", "", "", nil},
+		{"config", "/youtubei/v1/config", "application/x-protobuf", configFixture(testKey, keyIDBytes, 3600), "config", "observing", "", "mode", "passive_observe", "", keyIDBytes},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://youtubei.googleapis.com"+tc.path, nil)
+			ex := plugintest.NewHTTPExchange(req, p.budget)
+			ex.Flow = testFlow
+			res, err := plugintest.RunHTTP(t.Context(), inst, ex, func(_ context.Context, e *plugin.HTTPExchange) (*plugin.HTTPResponse, error) {
+				return e.NewResponse(testResponse(tc.body, tc.mime)), nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Trace.Rule != tc.rule || res.Trace.Outcome != tc.outcome || (tc.reason != "" && res.Trace.Reason != tc.reason) {
+				t.Fatalf("unexpected %s trace: %+v", tc.name, res.Trace)
+			}
+			if tc.attrKey != "" && res.Trace.Attributes[tc.attrKey] != tc.attrVal {
+				t.Fatalf("%s attr %s = %q, want %q", tc.name, tc.attrKey, res.Trace.Attributes[tc.attrKey], tc.attrVal)
+			}
+			if tc.wantEvent != "" && !slices.ContainsFunc(res.Trace.Events, func(ev plugin.TraceEvent) bool { return ev.Name == tc.wantEvent }) {
+				t.Fatalf("missing %s event: %+v", tc.wantEvent, res.Trace.Events)
+			}
+			if len(tc.forbidBytes) > 0 {
+				if raw, _ := json.Marshal(res.Trace); bytes.Contains(raw, tc.forbidBytes) {
+					t.Fatalf("%s trace leaked key material: %s", tc.name, raw)
+				}
+			}
+		})
+	}
+
+	// Warm initplayback records streaming delivery + ump_transform_installed + streaming UMP events.
+	h, d, _ := testOnesie(t, 25, 1, true)
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://rr1.googlevideo.com/initplayback", bytes.NewReader(ytBytes(3, ytBytes(5, keyIDBytes))))
+	reqObj, forward := plugin.NewHostHTTPRequest(req, plugin.HTTPRequestOptions{Budget: p.budget})
+	tr := plugin.NewTraceRecorder()
+	initEx := (&plugin.HTTPExchange{Request: reqObj, Flow: testFlow}).WithStep("*.googlevideo.com", nil, tr)
+	out, err := inst.HTTP(t.Context(), initEx, func(_ context.Context, e *plugin.HTTPExchange) (*plugin.HTTPResponse, error) {
+		wire := forwardRequest(t, forward)
+		_, _ = io.Copy(io.Discard, wire.Body)
+		_ = wire.Body.Close()
+		return e.NewResponse(testResponse(ytJoin(frame(10, h), frame(11, d), frame(21, []byte("media"))), "application/vnd.yt-ump")), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire := takeResponse(t, out)
+	_, _ = io.Copy(io.Discard, wire.Body)
+	_ = wire.Body.Close()
+	snap := tr.Snapshot()
+	if snap.Rule != "initplayback" || snap.Outcome != "streaming" || snap.Attributes["delivery"] != "streaming" {
+		t.Fatalf("unexpected initplayback trace: %+v", snap)
+	}
+	for _, wantEvent := range []string{"ump_transform_installed", "ump_rewritten", "ump_first_media_payload"} {
+		if !slices.ContainsFunc(snap.Events, func(ev plugin.TraceEvent) bool { return ev.Name == wantEvent }) {
+			t.Fatalf("missing %q event in initplayback trace: %+v", wantEvent, snap.Events)
+		}
+	}
+	if len(p.stats.outcomes.Snapshot()) == 0 {
+		t.Fatal("expected recorded outcomes")
 	}
 }
 
 func TestDiagnosticIncompleteConfiguration(t *testing.T) {
 	for _, mode := range []string{"closed", "partial", "budget", "keyless", "malformed", "bad_gzip"} {
 		t.Run(mode, func(t *testing.T) {
-			p := diagnosticPlugin(t, nil)
+			p, _ := diagnosticPlugin(t, nil)
 			data := configFixture(testKey, []byte("key-id"), 3600)
 			if mode == "keyless" {
 				data = ytUint(99, 1)
@@ -313,7 +413,7 @@ func TestDiagnosticUMPUnits(t *testing.T) {
 			budget := membuffer.NewBudget(maxWork)
 			source := &countingReader{r: bytes.NewReader(input)}
 			body := newUMPBody(t.Context(), io.NopCloser(source), budget, testKey)
-			var stats diagnostics
+			stats := diagnostics{outcomes: plugin.NewOutcomeRecorder()}
 			body.stats = &stats
 			defer body.Close()
 			assertOutcomes(t, &stats, opUMP, nil)
@@ -374,7 +474,7 @@ func TestDiagnosticUMPFailures(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			budget := membuffer.NewBudget(test.budget)
 			body := newUMPBody(t.Context(), io.NopCloser(bytes.NewReader(test.input)), budget, testKey)
-			var stats diagnostics
+			stats := diagnostics{outcomes: plugin.NewOutcomeRecorder()}
 			body.stats = &stats
 			got, err := io.ReadAll(body)
 			body.Close()
@@ -395,7 +495,7 @@ func TestDiagnosticUMPInterruptedControl(t *testing.T) {
 	budget := membuffer.NewBudget(maxWork)
 	body := newUMPBody(t.Context(), reader, budget, testKey)
 	defer body.Close()
-	var stats diagnostics
+	stats := diagnostics{outcomes: plugin.NewOutcomeRecorder()}
 	body.stats = &stats
 	done := make(chan struct{})
 	go func() {

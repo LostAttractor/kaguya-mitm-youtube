@@ -4,7 +4,9 @@
 package youtube
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/LostAttractor/kaguya/api"
@@ -22,8 +24,8 @@ func Commands(services plugincli.Services) []*cobra.Command {
 }
 
 func newStatusCommand(fetch plugincli.StatusSource) *cobra.Command {
-	command := plugincli.NewStatusCommand[diagnosticReport](fetch, func(cmd *cobra.Command, _ api.PluginStatus, instances []plugincli.DecodedInstance[diagnosticReport], theme clitable.Theme) error {
-		rendered, err := renderYouTubeStatus(instances, theme)
+	command := plugincli.NewReportCommand(fetch, func(cmd *cobra.Command, snapshot api.PluginStatus, theme clitable.Theme) error {
+		rendered, err := renderYouTubeStatus(snapshot.Plugins, theme)
 		if err != nil {
 			return err
 		}
@@ -37,7 +39,7 @@ func newStatusCommand(fetch plugincli.StatusSource) *cobra.Command {
 	return command
 }
 
-func renderYouTubeStatus(instances []plugincli.DecodedInstance[diagnosticReport], theme clitable.Theme) (string, error) {
+func renderYouTubeStatus(instances []api.PluginInstanceStatus, theme clitable.Theme) (string, error) {
 	colorOutcome := func(name string) string {
 		switch name {
 		case "rewritten", "key_observed":
@@ -61,38 +63,19 @@ func renderYouTubeStatus(instances []plugincli.DecodedInstance[diagnosticReport]
 	}
 	var blocks []string
 	for _, inst := range instances {
-		if inst.Status.Type != "youtube" && inst.Status.Type != "" {
+		if inst.Type != "youtube" && inst.Type != "" {
 			continue
 		}
-		id := terminaltext.Line(inst.Status.ID)
+		id := terminaltext.Line(inst.ID)
 		title := "YouTube"
 		if id != "" {
 			title = fmt.Sprintf("YouTube (%s)", id)
 		}
-		if !inst.Status.Enabled && !inst.HasDetails {
+		if !inst.Enabled && len(inst.Operations) == 0 {
 			blocks = append(blocks, theme.Section(title)+"\n"+theme.Dim("disabled"))
 			continue
 		}
-		if !inst.HasDetails {
-			return "", fmt.Errorf("plugins.%s: YouTube status unavailable; plugin details require administrator access", id)
-		}
-		var rows []table.Row
-		for _, op := range inst.Report.Operations {
-			opName := terminaltext.Line(op.Operation)
-			unit := terminaltext.Line(op.Unit)
-			for i, out := range op.Outcomes {
-				opCell, unitCell := "", ""
-				if i == 0 {
-					opCell, unitCell = opName, unit
-				}
-				rows = append(rows, table.Row{
-					opCell,
-					unitCell,
-					colorOutcome(terminaltext.Line(out.Outcome)),
-					fmt.Sprint(out.Count),
-				})
-			}
-		}
+		rows := operationRows(inst.Operations, colorOutcome)
 		if len(rows) == 0 {
 			blocks = append(blocks, theme.Section(title)+"\n"+theme.Dim("No recorded operations yet."))
 			continue
@@ -103,4 +86,54 @@ func renderYouTubeStatus(instances []plugincli.DecodedInstance[diagnosticReport]
 		return "YouTube: no configured instances", nil
 	}
 	return strings.Join(blocks, "\n\n"), nil
+}
+
+type groupedOp struct {
+	key      string
+	name     string
+	unit     string
+	order    int
+	outcomes []api.PluginOperationCount
+}
+
+func operationRows(counts []api.PluginOperationCount, colorOutcome func(string) string) []table.Row {
+	if len(counts) == 0 {
+		return nil
+	}
+	index := make(map[string]int)
+	var groups []groupedOp
+	for _, entry := range counts {
+		if entry.Count == 0 {
+			continue
+		}
+		pos, ok := index[entry.Operation]
+		if !ok {
+			name, unit, order := operationDisplay(entry.Operation)
+			pos = len(groups)
+			index[entry.Operation] = pos
+			groups = append(groups, groupedOp{key: entry.Operation, name: name, unit: unit, order: order})
+		}
+		groups[pos].outcomes = append(groups[pos].outcomes, entry)
+	}
+	slices.SortFunc(groups, func(a, b groupedOp) int {
+		return cmp.Or(cmp.Compare(a.order, b.order), cmp.Compare(a.key, b.key))
+	})
+	var rows []table.Row
+	for _, g := range groups {
+		opName := terminaltext.Line(g.name)
+		unit := terminaltext.Line(g.unit)
+		for i, out := range g.outcomes {
+			opCell, unitCell := "", ""
+			if i == 0 {
+				opCell, unitCell = opName, unit
+			}
+			rows = append(rows, table.Row{
+				opCell,
+				unitCell,
+				colorOutcome(terminaltext.Line(out.Outcome)),
+				fmt.Sprint(out.Count),
+			})
+		}
+	}
+	return rows
 }

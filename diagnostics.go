@@ -6,10 +6,10 @@ package youtube
 import (
 	"context"
 	"errors"
-	"sync/atomic"
 
+	"github.com/LostAttractor/kaguya/component/plugin"
+	"github.com/LostAttractor/kaguya/component/plugin/codec"
 	"github.com/LostAttractor/kaguya/pkg/membuffer"
-	"github.com/prometheus/client_golang/prometheus"
 )
 
 type operation uint8
@@ -28,16 +28,22 @@ const (
 	opUnmatched = operationCount
 )
 
-var operations = [operationCount]struct{ name, unit string }{
-	opPlayer:        {"player", "request"},
-	opWatch:         {"get_watch", "request"},
-	opAdBreak:       {"ad_break", "request"},
-	opInitPlayback:  {"initplayback", "request"},
-	opConfigRequest: {"config", "request"},
-	opLogRequest:    {"log_event", "request"},
-	opConfig:        {"config", "observation"},
-	opLogEvent:      {"log_event", "observation"},
-	opUMP:           {"ump", "control_candidate"},
+type operationMeta struct {
+	key  string
+	name string
+	unit string
+}
+
+var operations = [operationCount]operationMeta{
+	opPlayer:        {key: "player", name: "player", unit: "request"},
+	opWatch:         {key: "get_watch", name: "get_watch", unit: "request"},
+	opAdBreak:       {key: "ad_break", name: "ad_break", unit: "request"},
+	opInitPlayback:  {key: "initplayback", name: "initplayback", unit: "request"},
+	opConfigRequest: {key: "config", name: "config", unit: "request"},
+	opLogRequest:    {key: "log_event", name: "log_event", unit: "request"},
+	opConfig:        {key: "config_observation", name: "config", unit: "observation"},
+	opLogEvent:      {key: "log_event_observation", name: "log_event", unit: "observation"},
+	opUMP:           {key: "ump", name: "ump", unit: "control_candidate"},
 }
 
 type outcome uint8
@@ -77,67 +83,24 @@ var outcomeNames = [outcomeCount]string{
 	readFailure: "read_error", upstreamFailure: "upstream_error", processingFailure: "processing_error", canceled: "canceled", keyObserved: "key_observed",
 }
 
-var processingDesc = prometheus.NewDesc("youtube_processing_total", "YouTube processing decisions by operation, counting unit, and outcome; rewrites do not prove client delivery.", []string{"operation", "unit", "outcome"}, nil)
-
 type diagnostics struct {
-	counts [operationCount][outcomeCount]atomic.Uint64
-}
-
-type outcomeReport struct {
-	Outcome string `json:"outcome"`
-	Count   uint64 `json:"count"`
-}
-
-type operationReport struct {
-	Operation string          `json:"operation"`
-	Unit      string          `json:"unit"`
-	Outcomes  []outcomeReport `json:"outcomes"`
-}
-
-type diagnosticReport struct {
-	Operations []operationReport `json:"operations"`
+	outcomes *plugin.OutcomeRecorder
 }
 
 func (d *diagnostics) record(op operation, result outcome) {
-	if d != nil {
-		d.counts[op][result].Add(1)
+	if d == nil || d.outcomes == nil || op >= operationCount || result >= outcomeCount {
+		return
 	}
+	d.outcomes.Record(operations[op].key, outcomeNames[result])
 }
 
-func (d *diagnostics) snapshot() diagnosticReport {
-	report := diagnosticReport{Operations: []operationReport{}}
-	for op, spec := range operations {
-		entry := operationReport{Operation: spec.name, Unit: spec.unit}
-		for result, name := range outcomeNames {
-			if count := d.counts[op][result].Load(); count != 0 {
-				entry.Outcomes = append(entry.Outcomes, outcomeReport{Outcome: name, Count: count})
-			}
-		}
-		if len(entry.Outcomes) != 0 {
-			report.Operations = append(report.Operations, entry)
+func operationDisplay(key string) (name, unit string, order int) {
+	for i, spec := range operations {
+		if spec.key == key {
+			return spec.name, spec.unit, i
 		}
 	}
-	return report
-}
-
-func (p *youtube) Report() any { return p.stats.snapshot() }
-
-func (p *youtube) Describe(ch chan<- *prometheus.Desc) {
-	ch <- processingDesc
-	if p.observation.stages != nil {
-		p.observation.stages.Describe(ch)
-	}
-}
-
-func (p *youtube) Collect(ch chan<- prometheus.Metric) {
-	for _, op := range p.stats.snapshot().Operations {
-		for _, result := range op.Outcomes {
-			ch <- prometheus.MustNewConstMetric(processingDesc, prometheus.CounterValue, float64(result.Count), op.Operation, op.Unit, result.Outcome)
-		}
-	}
-	if p.observation.stages != nil {
-		p.observation.stages.Collect(ch)
-	}
+	return key, "operation", int(operationCount)
 }
 
 func errorOutcome(err error, fallback outcome) outcome {
@@ -148,7 +111,7 @@ func errorOutcome(err error, fallback outcome) outcome {
 		return budgetExhausted
 	case errors.Is(err, membuffer.ErrTooLarge), errors.Is(err, errMessageSize):
 		return sizeLimit
-	case errors.Is(err, errUnsupportedEncoding):
+	case errors.Is(err, errUnsupportedEncoding), errors.Is(err, codec.ErrUnsupported):
 		return unsupportedEncoding
 	case errors.Is(err, errAuthentication):
 		return authenticationFailed
